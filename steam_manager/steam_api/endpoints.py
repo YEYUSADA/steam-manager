@@ -66,6 +66,16 @@ class PriceInfo:
     name: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class AppMeta:
+    """单个 AppID 的商店元数据（类型、所属基础游戏、DLC 列表）。"""
+
+    appid: int
+    app_type: str = ""
+    fullgame_appid: Optional[int] = None
+    dlc_appids: Tuple[int, ...] = ()
+
+
 def _to_int(value: Any) -> Optional[int]:
     """尽力把接口返回值转换为 int，失败返回 None。"""
     if value is None or isinstance(value, bool):
@@ -363,6 +373,40 @@ class StoreApi:
         return result
 
     # ------------------------------------------------------------ 游戏名称本地化
+    def get_app_meta(self, appid: int) -> AppMeta:
+        """查询某 AppID 的类型、DLC 列表与所属基础游戏。
+
+        依次尝试 CN/schinese 与 US/english（地区受限游戏在 CN 下会返回
+        ``success: false``；US 下仍可拿到 ``type`` / ``dlc`` / ``fullgame``）。
+        """
+        for cc, lang in (("cn", "schinese"), ("us", "english")):
+            try:
+                data = self.http.get_json(
+                    f"{BASE_STORE}/api/appdetails",
+                    params={
+                        "appids": int(appid),
+                        "cc": cc,
+                        "l": lang,
+                        "filters": "basic",
+                    },
+                )
+            except SteamError:
+                continue
+            payload = data.get(str(appid)) if isinstance(data, dict) else None
+            info = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(info, dict):
+                continue
+            raw_dlc = info.get("dlc")
+            dlcs = tuple(_to_int(x) for x in raw_dlc if _to_int(x) is not None) if isinstance(raw_dlc, list) else ()
+            fullgame = _to_int(info.get("fullgame", {}).get("appid")) if isinstance(info.get("fullgame"), dict) else None
+            return AppMeta(
+                appid=int(appid),
+                app_type=str(info.get("type") or ""),
+                fullgame_appid=fullgame,
+                dlc_appids=dlcs,
+            )
+        return AppMeta(appid=int(appid))
+
     def get_localized_names(
         self,
         appids: Sequence[int],

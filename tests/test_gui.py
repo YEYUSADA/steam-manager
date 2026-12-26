@@ -25,7 +25,7 @@ from steam_manager.gui.images import (
     build_asset_url,
     sniff_content_type,
 )
-from steam_manager.gui.jobs import JobBusyError, JobManager
+from steam_manager.gui.jobs import JobManager
 from steam_manager.gui.server import create_gui_server
 from steam_manager.gui.store_proxy import (
     STORE_RELAY_PREFIX,
@@ -174,12 +174,17 @@ def test_static_pages_and_health(server):
     assert status == 200
     html = raw.decode("utf-8")
     assert "Steam 管家助手" in html and "多账号管家" not in html
+    assert 'data-page="jobs"' in html and 'id="navJobsCount"' in html and 'id="basePill"' in html
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in html
     assert "/static/favicon.svg" in html
     status, css = http_json(server, "/static/style.css")
     assert status == 200 and b".wl-row" in css
     status, js = http_json(server, "/static/app.js")
     assert status == 200 and b"/api/jobs/launch" in js and b"/api/store/gateway" in js
+    assert b"/api/login/reset" in js and b"/cancel" in js and b"/confirm" in js
+    assert b"auto: true" in js and b"base_currency" in js and b"queue-grid" in js
+    status, css = http_json(server, "/static/style.css")
+    assert status == 200 and b".queue-grid" in css and b".global-header" in css
     status, icon = http_json(server, "/static/favicon.svg")
     assert status == 200 and b"<svg" in icon
     status, ico = http_json(server, "/static/favicon.ico")
@@ -187,7 +192,7 @@ def test_static_pages_and_health(server):
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.5.0"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.6.0"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 
@@ -196,23 +201,27 @@ def test_wishlist_payload_has_names_regional_prices_targets_actions_and_images(s
     status, data = http_json(server, "/api/wishlist")
     assert status == 200
     assert data["stats"]["total"] == 1
-    assert data["stats"]["adds"] == 1 and data["stats"]["removes"] == 2
+    # main 已直接拥有 620：只移除愿望单、不再添加
+    assert data["stats"]["adds"] == 0 and data["stats"]["removes"] == 2
     game = data["games"][0]
     assert game["appid"] == 620 and game["name"] == "传送门 2"  # 优先中文名
+    assert game["is_owned"] is True and game["owned_by"] == ["main"]
+    assert game["is_unowned_dlc"] is False
     assert game["name_en"] == "Portal 2"
     assert game["images"]["header"] == "/api/image/620/header"
     assert game["images"]["library"] == "/api/image/620/library"
-    assert abs(game["min_price_cny"] - 69.93) < 0.01
-    assert game["target_accounts"] == ["alt2"]
+    assert game["min_price_cny"] is None
+    assert game["target_accounts"] == []
     offers = {o["account_label"]: o for o in game["offers"]}
     assert offers["main"]["local_price"] == "¥99.00" and offers["main"]["in_wishlist"] is True
     assert offers["main"]["is_target"] is False
     assert offers["alt1"]["local_price"] == "$19.99" and abs(offers["alt1"]["price_cny"] - 139.93) < 0.01
-    assert offers["alt2"]["is_lowest"] is True and offers["alt2"]["is_target"] is True
+    assert offers["alt2"]["is_lowest"] is False and offers["alt2"]["is_target"] is False
     assert offers["alt2"]["in_wishlist"] is False and offers["alt2"]["local_price"] == "$9.99"
     actions = {(a["account_label"], a["action"]) for a in game["actions"]}
-    assert actions == {("alt2", "add"), ("main", "remove"), ("alt1", "remove")}
+    assert actions == {("main", "remove"), ("alt1", "remove")}
     assert all(a["reason"] for a in game["actions"])
+    assert any("直接拥有" in n for n in game["notes"])
 
 
 def test_library_payload_groups_sources_and_launch_candidates(server):
@@ -288,6 +297,22 @@ def test_rates_payload_config_read_and_update(server):
     assert status == 400
     status, cfg2 = http_json(server, "/api/config")
     assert cfg2["http"]["proxy"] == "http://127.0.0.1:7890" and cfg2["wishlist"]["price_tolerance_cny"] == 2.5
+
+    # 基准货币可切换，默认 CNY
+    assert cfg2["exchange"]["base_currency"] == "CNY" and cfg2["exchange"]["base_symbol"] == "¥"
+    today = date.today().isoformat()
+    ctx_rates = AppContext.create(server.fixture.config_path)
+    ctx_rates.repos.rates.upsert_many("USD", today, {"CNY": 0.14, "EUR": 0.92}, "exchangerate_api")
+    ctx_rates.close()
+    status, res = http_json(server, "/api/config", method="POST", body={"base_currency": "USD"})
+    assert status == 200 and "exchange.base_currency" in res["saved"]
+    assert res["config"]["exchange"]["base_currency"] == "USD"
+    assert res["config"]["exchange"]["base_symbol"] == "$"
+    status, rates = http_json(server, "/api/rates")
+    assert rates["base"] == "USD" and rates["base_symbol"] == "$"
+    assert {r["currency"]: r["is_base"] for r in rates["rows"]}["USD"] is True
+    status, err = http_json(server, "/api/config", method="POST", body={"base_currency": "FAKE"})
+    assert status == 400
 
 
 def test_account_add_toggle_delete_via_api(server):
@@ -393,15 +418,15 @@ def test_job_wishlist_scan_dry_run_plans_actions_without_writing(server, monkeyp
     finished = wait_job(server, job["id"])
     assert finished["status"] == "success", flat_job_text(finished)
     assert finished["result"]["dry_run"] is True
-    assert finished["result"]["planned_adds"] == 1 and finished["result"]["planned_removes"] == 1
+    assert finished["result"]["planned_adds"] == 0 and finished["result"]["planned_removes"] == 1
     assert finished["result"]["executed_ok"] == 0
     text = flat_job_text(finished)
-    assert "Portal 2" in text and "计划：+ 添加 [alt2]" in text
+    assert "Portal 2" in text and "计划：- 移除 [main]" in text
     assert "DRY-RUN" in text
     assert session_calls == []  # dry-run 绝不调用 Steam 写接口
     # 扫描结果已写入本地数据库（成员/报价），供汇总页展示
     status, payload = http_json(server, "/api/wishlist")
-    assert payload["stats"]["adds"] == 1 and payload["stats"]["removes"] == 1
+    assert payload["stats"]["adds"] == 0 and payload["stats"]["removes"] == 1
 
 
 def test_job_wishlist_apply_executes_add_and_remove(server, monkeypatch):
@@ -424,14 +449,13 @@ def test_job_wishlist_apply_executes_add_and_remove(server, monkeypatch):
     assert status == 202
     finished = wait_job(server, job["id"])
     assert finished["status"] == "success", flat_job_text(finished)
-    assert finished["result"]["executed_ok"] == 2 and finished["result"]["executed_failed"] == 0
-    assert sorted(calls) == [("add", 620), ("remove", 620)]
+    assert finished["result"]["executed_ok"] == 1 and finished["result"]["executed_failed"] == 0
+    assert sorted(calls) == [("remove", 620)]
     text = flat_job_text(finished)
-    assert "成功：[alt2] 添加" in text and "成功：[" in text
-    # DB 成员表已更新：只有 alt2 还在 620 的愿望单里
+    assert "成功：[main] 移除" in text
+    # DB 成员表已更新：620 已直接拥有，所有账号愿望单均已清理
     status, payload = http_json(server, "/api/wishlist")
-    assert payload["games"][0]["in_wishlist_accounts"] == ["alt2"]
-    assert payload["games"][0]["actions"] == []
+    assert payload["games"] == []
 
 
 def test_job_wishlist_add_fetches_prices_and_adds_to_lowest_account(server, monkeypatch):
@@ -510,6 +534,38 @@ def test_job_wishlist_remove_removes_from_all_accounts_holding_game(server, monk
     assert finished2["status"] == "failed" and "不在任何" in finished2["error"]
 
 
+def test_owned_game_cleans_wishlist_but_keeps_unowned_dlc(server):
+    """已直接拥有的游戏清理愿望单；对应游戏未实际拥有的 DLC 必须保留。"""
+    fx = server.fixture
+    from steam_manager.cli.context import AppContext
+
+    ctx = AppContext.create(fx.config_path)
+    repos = ctx.repos
+    repos.library.replace_direct_games(fx.alt1.id, [(440, "Team Fortress 2"), (7002, "Owned DLC")])
+    repos.app_meta.upsert(620, app_type="game", dlc_appids=[7001, 7002])
+    repos.app_meta.upsert(7001, app_type="dlc", fullgame_appid=620)
+    repos.app_meta.upsert(7002, app_type="dlc", fullgame_appid=620)
+    for account in (fx.main, fx.alt1):
+        repos.wishlist.add_membership(account.id, 7001, "Unowned DLC")
+        repos.wishlist.add_membership(account.id, 7002, "Owned DLC")
+    ctx.close()
+
+    status, data = http_json(server, "/api/wishlist")
+    assert status == 200
+    games = {g["appid"]: g for g in data["games"]}
+    assert games[620]["is_owned"] is True
+    assert {(a["account_label"], a["action"]) for a in games[620]["actions"]} == {
+        ("main", "remove"), ("alt1", "remove")
+    }
+    # 7001 是已拥有基础游戏 620 的 DLC，但无人直接拥有 → 保护，不生成删除动作
+    assert games[7001]["is_unowned_dlc"] is True and games[7001]["is_owned"] is False
+    assert games[7001]["actions"] == []
+    assert any("未实际拥有" in n for n in games[7001]["notes"])
+    # 7002 是已直接拥有的 DLC → 正常清理
+    assert games[7002]["is_owned"] is True
+    assert any(a["action"] == "remove" for a in games[7002]["actions"])
+
+
 # ---------------------------------------------------------------------- 任务：启动游戏
 def _patch_launch_env(monkeypatch, tmp_path: Path) -> List[Tuple[str, int]]:
     calls: List[Tuple[str, int]] = []
@@ -520,6 +576,7 @@ def _patch_launch_env(monkeypatch, tmp_path: Path) -> List[Tuple[str, int]]:
 
     monkeypatch.setattr("steam_manager.gui.jobs.steam_exe_path", lambda cfg: tmp_path / "Steam" / "steam.exe")
     monkeypatch.setattr("steam_manager.gui.jobs.elevation.requires_elevation_for_steam", lambda exe: False)
+    monkeypatch.setattr("steam_manager.gui.jobs.game_installed.is_app_installed", lambda *a, **kw: True)
     monkeypatch.setattr(LaunchService, "launch", fake_launch)
     return calls
 
@@ -589,6 +646,62 @@ def test_job_launch_uses_elevation_when_steam_requires_admin(server, tmp_path, m
     assert "管理员权限" in flat_job_text(finished)
 
 
+def test_job_launch_waits_for_download_confirmation(server, tmp_path, monkeypatch):
+    calls = _patch_launch_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("steam_manager.gui.jobs.game_installed.is_app_installed", lambda *a, **kw: False)
+    downloads: List[int] = []
+    monkeypatch.setattr(
+        "steam_manager.gui.jobs.game_installed.install_game",
+        lambda appid, cfg, **kw: downloads.append(appid),
+    )
+
+    status, job = http_json(server, "/api/jobs/launch", method="POST", body={"appid": 620, "account": "main"})
+    assert status == 202
+    deadline = time.time() + 10
+    snap = None
+    while time.time() < deadline:
+        snap = server.jobs.get(job["id"])
+        if snap and snap["needs_confirm"]:
+            break
+        time.sleep(0.05)
+    assert snap is not None and snap["needs_confirm"] is True
+    assert "尚未下载" in snap["confirm_message"] and "main" in snap["confirm_message"]
+    assert calls == [("main", 620)]
+
+    status, confirmed = http_json(server, f"/api/jobs/{job['id']}/confirm", method="POST", body={"confirm": True})
+    assert status == 200
+    finished = wait_job(server, job["id"])
+    assert finished["status"] == "success", flat_job_text(finished)
+    assert finished["result"]["needs_download"] is True and finished["result"]["download_started"] is True
+    assert downloads == [620]
+    assert "steam://install/620" in flat_job_text(finished)
+
+
+def test_job_launch_download_declined_keeps_account_logged_in(server, tmp_path, monkeypatch):
+    _patch_launch_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("steam_manager.gui.jobs.game_installed.is_app_installed", lambda *a, **kw: False)
+    downloads: List[int] = []
+    monkeypatch.setattr(
+        "steam_manager.gui.jobs.game_installed.install_game",
+        lambda appid, cfg, **kw: downloads.append(appid),
+    )
+
+    status, job = http_json(server, "/api/jobs/launch", method="POST", body={"appid": 620, "account": "main"})
+    assert status == 202
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if server.jobs.get(job["id"])["needs_confirm"]:
+            break
+        time.sleep(0.05)
+    status, _ = http_json(server, f"/api/jobs/{job['id']}/confirm", method="POST", body={"confirm": False})
+    assert status == 200
+    finished = wait_job(server, job["id"])
+    assert finished["status"] == "success"
+    assert finished["result"]["download_started"] is False
+    assert downloads == []
+    assert "已切换到账号" in finished["result"]["message"]
+
+
 # ---------------------------------------------------------------------- 任务：汇率 / 并发 / 登录状态
 def test_job_rates_refresh_and_reprice(server, monkeypatch):
     today = date.today().isoformat()
@@ -612,36 +725,72 @@ def test_job_rates_refresh_and_reprice(server, monkeypatch):
     assert "USD: 1 USD = 7.200000 CNY" in text and "重算历史报价：更新 3 条" in text
 
 
-def test_job_manager_rejects_parallel_jobs_and_keeps_logs(tmp_path):
+def test_job_manager_queues_tasks_tracks_progress_and_supports_cancel(tmp_path):
     fx = Fixture(tmp_path)
     manager = JobManager(fx.config_path)
     gate = threading.Event()
+    second_started = threading.Event()
 
     def slow(ctx, job):
+        job.set_progress(35, "处理中")
         job.log("开始慢任务")
-        gate.wait(10)
+        job.wait_or_cancel(10)
         return {"message": "慢任务完成"}
 
+    def quick(ctx, job):
+        second_started.set()
+        job.log("第二个任务执行")
+        return {"message": "第二个任务完成"}
+
     first = manager.submit("slow", "慢任务", slow)
+    second = manager.submit("quick", "第二个任务", quick)
+    third = manager.submit("quick", "第三个任务", quick)
+    assert first["status"] == "running"
+    assert second["status"] == "queued" and second["queue_position"] == 1
+    assert third["status"] == "queued" and third["queue_position"] == 2
+    assert manager.summary()["queued"] == 2
+
+    # 取消排队中的第三个任务，立即生效
+    cancelled = manager.cancel(third["id"])
+    assert cancelled["status"] == "cancelled"
+    assert manager.summary()["queued"] == 1
+
     try:
-        with pytest.raises(JobBusyError, match="慢任务"):
-            manager.submit("slow2", "第二个任务", slow)
+        # 等待慢任务真正进入 runner 后再请求终止
+        deadline = time.time() + 5
+        while time.time() < deadline and "开始慢任务" not in [
+            line["text"] for line in manager.get(first["id"])["lines"]
+        ]:
+            time.sleep(0.02)
+        # 运行中的任务可请求终止（协作式）
+        running = manager.cancel(first["id"])
+        assert running["cancel_requested"] is True
+        deadline = time.time() + 10
+        snap = None
+        while time.time() < deadline:
+            snap = manager.get(first["id"])
+            if snap and snap["status"] != "running" and snap["status"] != "cancelling":
+                break
+            time.sleep(0.05)
+        assert snap is not None and snap["status"] == "cancelled"
+        # 第一个任务结束后，队列中的第二个自动启动
+        assert second_started.wait(5)
     finally:
         gate.set()
+    finished = manager.get(first["id"])
+    assert finished["status"] == "cancelled"
     deadline = time.time() + 10
-    snapshot = None
     while time.time() < deadline:
-        snapshot = manager.get(first["id"])
-        if snapshot and snapshot["status"] != "running":
+        snap2 = manager.get(second["id"])
+        if snap2 and snap2["status"] != "running" and snap2["status"] != "queued":
             break
         time.sleep(0.05)
-    assert snapshot is not None and snapshot["status"] == "success"
-    assert snapshot["result"] == {"message": "慢任务完成"}
-    texts = [line["text"] for line in snapshot["lines"]]
-    assert "开始慢任务" in texts and "任务完成。" in texts
+    assert snap2["status"] == "success" and snap2["result"] == {"message": "第二个任务完成"}
+    texts = [line["text"] for line in manager.get(first["id"])["lines"]]
+    assert "开始慢任务" in texts
 
 
-def test_parallel_job_returns_409_via_http(server, monkeypatch):
+def test_parallel_job_is_queued_and_cancellable_via_http(server, monkeypatch):
     gate = threading.Event()
 
     def slow_rates(ctx, job):
@@ -652,11 +801,11 @@ def test_parallel_job_returns_409_via_http(server, monkeypatch):
     monkeypatch.setattr("steam_manager.gui.server.job_rates_refresh", slow_rates)
     status, first = http_json(server, "/api/jobs/rates-refresh", method="POST", body={})
     assert status == 202
-    try:
-        status, err = http_json(server, "/api/jobs/rates-refresh", method="POST", body={})
-        assert status == 409 and "已有任务正在执行" in err["error"]
-    finally:
-        gate.set()
+    status, second = http_json(server, "/api/jobs/rates-refresh", method="POST", body={})
+    assert status == 202 and second["status"] == "queued"
+    status, cancelled = http_json(server, f"/api/jobs/{second['id']}/cancel", method="POST", body={})
+    assert status == 200 and cancelled["status"] == "cancelled"
+    gate.set()
     finished = wait_job(server, first["id"])
     assert finished["status"] == "success"
 
@@ -862,6 +1011,75 @@ def test_real_game_image_endpoint_for_new_and_old_games(server, tmp_path, monkey
     assert status == 200 and raw == jpeg
     assert requested[0].endswith("/steam/apps/3978320/capsule_616x353.jpg")
     assert requested[-1] == asset_url
+
+
+def test_image_cache_falls_back_to_us_context_for_country_restricted_game(tmp_path, monkeypatch):
+    """地区受限/成人游戏在 CN 下无 assets，需回退 US/english 并带年龄 Cookie 取图。"""
+    config_path = _image_config(tmp_path)
+    cache = ImageCache(config_path)
+    jpeg = b"\xff\xd8\xff\xe0" + b"a" * 300
+    asset_url = (
+        "https://shared.akamai.steamstatic.com/store_item_assets/"
+        "steam/apps/4327690/3e47115faec61efa2b1de99becc5c0f5b8190708/header.jpg?t=1797391287"
+    )
+    calls: List[Dict[str, Any]] = []
+
+    class FakeResp:
+        def __init__(self, data: Dict[str, Any]):
+            self._data = data
+            self.status_code = 200
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def get(self, url, params=None, headers=None):
+            calls.append({"url": url, "params": params, "headers": headers or {}})
+            payload = json.loads((params or {}).get("input_json", "{}"))
+            cc = payload.get("context", {}).get("country_code")
+            if cc == "CN":
+                return FakeResp(
+                    {
+                        "response": {
+                            "store_items": [
+                                {
+                                    "appid": 4327690,
+                                    "success": 15,
+                                    "visible": False,
+                                    "unvailable_for_country_restriction": True,
+                                }
+                            ]
+                        }
+                    }
+                )
+            return FakeResp(
+                {
+                    "response": {
+                        "store_items": [
+                            {
+                                "appid": 4327690,
+                                "success": 1,
+                                "assets": {
+                                    "asset_url_format": "steam/apps/4327690/${FILENAME}?t=1797391287",
+                                    "header": "3e47115faec61efa2b1de99becc5c0f5b8190708/header.jpg",
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+
+    monkeypatch.setattr(cache, "_client_for", lambda proxy: FakeClient())
+    monkeypatch.setattr(
+        cache,
+        "_download",
+        lambda url, proxy: (jpeg, "image/jpeg") if url == asset_url else None,
+    )
+    data, ctype = cache.fetch(4327690, "header")
+    assert data == jpeg and ctype == "image/jpeg"
+    assert [c["params"]["input_json"].find('"CN"') >= 0 for c in calls] == [True, False]
+    assert "birthtime=" in gui_images.MATURE_COOKIES
+    cache.close()
 
 
 # ---------------------------------------------------------------------- 商店代理（网关）
@@ -1113,15 +1331,15 @@ def test_store_compare_cached_prices_targets_and_wishlist_state(server):
     status, data = http_json(server, "/api/store/compare?appid=620")
     assert status == 200
     assert data["appid"] == 620 and data["name"] == "传送门 2"
-    assert data["has_quotes"] is True and abs(data["min_price_cny"] - 69.93) < 0.01
-    assert data["target_accounts"] == ["alt2"]
+    assert data["has_quotes"] is True and data["is_owned"] is True
+    assert data["min_price_cny"] is None and data["target_accounts"] == []
     assert data["in_wishlist_accounts"] == ["main", "alt1"]
     offers = {o["account_label"]: o for o in data["offers"]}
-    assert offers["alt2"]["is_lowest"] and offers["alt2"]["is_target"] and not offers["alt2"]["in_wishlist"]
+    assert not offers["alt2"]["is_lowest"] and not offers["alt2"]["is_target"] and not offers["alt2"]["in_wishlist"]
     assert offers["main"]["in_wishlist"] and not offers["main"]["is_target"]
     assert abs(offers["main"]["price_cny"] - 99.0) < 0.01 and offers["main"]["local_price"] == "¥99.00"
     actions = {(a["account_label"], a["action"]) for a in data["actions"]}
-    assert {("alt2", "add"), ("main", "remove"), ("alt1", "remove")} <= actions
+    assert {("main", "remove"), ("alt1", "remove")} <= actions
     assert data["missing_accounts"] == []
     assert data["images"]["capsule_big"] == "/api/image/620/capsule_big"
     assert data["store_url"] == "https://store.steampowered.com/app/620/"
@@ -1164,3 +1382,25 @@ def test_store_compare_refresh_fetches_prices_and_caches_quotes(server, monkeypa
 
     status, err = http_json(server, "/api/store/compare", method="POST", body={"appid": "x", "refresh": True})
     assert status == 400
+
+
+def test_store_compare_auto_refreshes_on_entering_game_page(server, monkeypatch):
+    calls: List[int] = []
+    prices = {"CN": ("CNY", 4800), "US": ("USD", 999), "TR": ("USD", 659)}
+
+    def fake_prices(self, appids, country_code, default_currency=None):
+        calls.append(int(appids[0]))
+        currency, minor = prices[country_code.upper()]
+        return {int(a): PriceInfo(int(a), True, currency, minor) for a in appids}
+
+    monkeypatch.setattr(StoreApi, "get_prices_bulk", fake_prices)
+    monkeypatch.setattr(StoreApi, "get_localized_names", lambda self, appids, **kw: {4327690: "测试游戏"})
+
+    payload = {"appid": 4327690, "auto": True}
+    status, first = http_json(server, "/api/store/compare", method="POST", body=payload)
+    assert status == 200 and first["refreshed"] is True and first["auto"] is True
+    assert first["has_quotes"] is True and len(calls) == 3
+    # 10 分钟内重复进入同一游戏页直接复用缓存，不重复请求 Steam
+    status, second = http_json(server, "/api/store/compare", method="POST", body=payload)
+    assert status == 200 and second["refreshed"] is False and len(calls) == 3
+    assert abs(second["min_price_cny"] - first["min_price_cny"]) < 0.01

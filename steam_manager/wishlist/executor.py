@@ -59,7 +59,13 @@ class WishlistExecutor:
         self._warn = warn or (lambda msg: logger.warning(msg))
         self._sessions: Dict[int, StoreSessionApi] = {}
 
-    def execute(self, actions: Sequence[PlannedAction], *, dry_run: bool = False) -> ExecutionReport:
+    def execute(
+        self,
+        actions: Sequence[PlannedAction],
+        *,
+        dry_run: bool = False,
+        cancel_check: Optional[Callable[[], None]] = None,
+    ) -> ExecutionReport:
         """执行一批动作。
 
         Args:
@@ -73,6 +79,8 @@ class WishlistExecutor:
         if dry_run:
             return report
         for action in actions:
+            if cancel_check:
+                cancel_check()
             try:
                 session = self._get_session(action.account_id)
                 if action.action == ACTION_ADD:

@@ -102,6 +102,15 @@ CREATE TABLE IF NOT EXISTS app_names (
     updated_at TEXT NOT NULL
 );
 
+-- 应用元数据缓存（类型/DLC 归属），用于“已拥有游戏清理愿望单时保留未拥有 DLC”
+CREATE TABLE IF NOT EXISTS app_meta (
+    appid INTEGER PRIMARY KEY,
+    app_type TEXT NOT NULL DEFAULT '',
+    fullgame_appid INTEGER,
+    dlc_appids TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,

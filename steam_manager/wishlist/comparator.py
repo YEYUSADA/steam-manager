@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Set
 
 ACTION_ADD = "add"
 ACTION_REMOVE = "remove"
@@ -75,6 +75,10 @@ def plan_app_decision(
     offers: Sequence[AccountOffer],
     current_wishlist_account_ids: Iterable[int],
     tolerance_cny: float = 1.00,
+    *,
+    owned_appids: Optional[Set[int]] = None,
+    protected_dlc: bool = False,
+    currency_symbol: str = "¥",
 ) -> AppDecision:
     """对单个 AppID 生成调度决策。
 
@@ -83,7 +87,9 @@ def plan_app_decision(
         game_name: 游戏名（仅用于展示/审计）
         offers: 收集到的各账号报价（可包含不可用报价）
         current_wishlist_account_ids: 当前愿望单中包含该游戏的账号 ID 集合
-        tolerance_cny: 允许的差价（人民币元），默认 1.00；差价恰好等于该值仍保留
+        tolerance_cny: 允许的差价（基准货币元），默认 1.00；差价恰好等于该值仍保留
+        owned_appids: 任一账号已直接拥有的 AppID 集合；已拥有游戏只移除愿望单、不再添加
+        protected_dlc: True 表示这是已拥有基础游戏的未拥有 DLC，必须保留愿望单
 
     Returns:
         AppDecision：最低价、目标账号集合、不可用账号、add/remove 动作与说明。
@@ -91,6 +97,43 @@ def plan_app_decision(
     current = {int(i) for i in current_wishlist_account_ids}
     tolerance_cents = to_cents(max(tolerance_cny, 0.0))
     notes: List[str] = []
+
+    if protected_dlc and appid not in (owned_appids or set()):
+        notes.append("对应基础游戏已直接拥有，但此 DLC 未实际拥有，保留愿望单条目")
+        return AppDecision(
+            appid=appid,
+            game_name=game_name,
+            min_price_cny=min((o.price_cny for o in offers if o.usable), default=None),
+            target_account_ids=[],
+            unavailable_account_ids=[],
+            actions=[],
+            notes=notes,
+        )
+
+    if owned_appids and appid in owned_appids:
+        notes.append("该游戏已在账号中直接拥有，从所有愿望单中移除且不再添加")
+        remove_actions = [
+            PlannedAction(
+                appid=appid,
+                game_name=game_name,
+                account_id=account_id,
+                account_label=next(
+                    (o.account_label for o in offers if o.account_id == account_id), f"#{account_id}"
+                ),
+                action=ACTION_REMOVE,
+                reason="已在账号中直接拥有，清理愿望单（未实际拥有的 DLC 不受影响）",
+            )
+            for account_id in sorted(current)
+        ]
+        return AppDecision(
+            appid=appid,
+            game_name=game_name,
+            min_price_cny=None,
+            target_account_ids=[],
+            unavailable_account_ids=[],
+            actions=remove_actions,
+            notes=notes,
+        )
 
     usable = [o for o in offers if o.usable]
     unavailable = [o for o in offers if not o.usable]
@@ -132,8 +175,8 @@ def plan_app_decision(
                 account_label=offer.account_label,
                 action=ACTION_ADD,
                 reason=(
-                    f"报价 ¥{offer.price_cny:.2f}，仅比最低价高 ¥{diff / 100:.2f}"
-                    f"（≤ 容差 ¥{tolerance_cny:.2f}）；当前不在愿望单 → 添加"
+                    f"报价 {currency_symbol}{offer.price_cny:.2f}，仅比最低价高 {currency_symbol}{diff / 100:.2f}"
+                    f"（≤ 容差 {currency_symbol}{tolerance_cny:.2f}）；当前不在愿望单 → 添加"
                 ),
                 price_cny=offer.price_cny,
             )
@@ -152,8 +195,8 @@ def plan_app_decision(
                 account_label=offer.account_label,
                 action=ACTION_REMOVE,
                 reason=(
-                    f"报价 ¥{offer.price_cny:.2f}，比最低价高 ¥{diff / 100:.2f}"
-                    f"（> 容差 ¥{tolerance_cny:.2f}） → 从愿望单移除"
+                    f"报价 {currency_symbol}{offer.price_cny:.2f}，比最低价高 {currency_symbol}{diff / 100:.2f}"
+                    f"（> 容差 {currency_symbol}{tolerance_cny:.2f}） → 从愿望单移除"
                 ),
                 price_cny=offer.price_cny,
             )

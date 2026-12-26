@@ -9,9 +9,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Callable, Dict, List, Optional, Sequence, Set
 
 from steam_manager.config import Config
+from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS
 from steam_manager.storage.dao import Repositories
 from steam_manager.storage.models import Account, PriceQuote
 from steam_manager.wishlist.comparator import (
@@ -73,8 +74,13 @@ class WishlistService:
     # ------------------------------------------------------------------ 配置
     @property
     def tolerance_cny(self) -> float:
-        """允许差价（人民币元），来自 ``wishlist.price_tolerance_cny``。"""
+        """允许差价（基准货币单位），来自 ``wishlist.price_tolerance_cny``。"""
         return float(self.config.get("wishlist.price_tolerance_cny", 1.00))
+
+    @property
+    def base_currency(self) -> str:
+        """当前汇率基准货币（默认 CNY）。"""
+        return str(self.config.get("exchange.base_currency", "CNY")).upper()
 
     @property
     def probe_missing(self) -> bool:
@@ -88,6 +94,7 @@ class WishlistService:
         dry_run: bool = False,
         account_labels: Optional[Sequence[str]] = None,
         force_rates: bool = False,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> SyncOutcome:
         """执行一次完整的同步与调度。
 
@@ -121,8 +128,15 @@ class WishlistService:
         # 已有报价（含此前探测缓存）的 CNY 金额按最新汇率重算，避免汇率更新后仍用旧折算值比价
         repriced = self.reprice_quotes()
 
+        if cancel_check:
+            cancel_check()
+
+        # 0) 刷新“已拥有游戏 → DLC”元数据目录（用于清理愿望单时保护未拥有的 DLC）
+        owned = self.owned_appids()
+        self._refresh_dlc_catalog(owned, cancel_check=cancel_check)
+
         # 1) 扫描愿望单 + 地区报价
-        scan = self.scanner.scan_accounts(accounts)
+        scan = self.scanner.scan_accounts(accounts, cancel_check=cancel_check)
         participating = [a for a in accounts if a.label in set(scan.scanned)]
 
         # 2) 游戏全集 = 参与账号当前愿望单的并集
@@ -132,14 +146,16 @@ class WishlistService:
         # 3) 为缺失账号补探测报价（发现更便宜地区 → 触发 add）
         probed = 0
         if self.probe_missing and appids and participating:
-            probed = self.scanner.probe_missing(participating, sorted(appids))
+            probed = self.scanner.probe_missing(participating, sorted(appids), cancel_check=cancel_check)
 
         # 4) 比价并生成调度动作
         decisions = self._decide(participating, members)
         actions = flatten_actions(decisions)
 
         # 5) 执行（或 dry-run）
-        execution = self.executor.execute(actions, dry_run=dry_run)
+        if cancel_check:
+            cancel_check()
+        execution = self.executor.execute(actions, dry_run=dry_run, cancel_check=cancel_check)
         return SyncOutcome(
             decisions=decisions,
             execution=execution,
@@ -148,6 +164,53 @@ class WishlistService:
             repriced_quotes=repriced,
             tolerance_cny=self.tolerance_cny,
         )
+
+    def owned_appids(self) -> Set[int]:
+        """返回所有启用账号“直接拥有”的 AppID 集合（家庭共享不算实际拥有）。"""
+        enabled = {a.id for a in self.repos.accounts.list_all(enabled_only=True)}
+        return {
+            int(game.appid)
+            for game in self.repos.library.list_games()
+            if game.account_id in enabled and not game.is_family_shared
+        }
+
+    def is_protected_dlc(self, appid: int, owned: Optional[Set[int]] = None) -> bool:
+        """判断某愿望单条目是否为「已拥有基础游戏但未实际拥有」的 DLC。
+
+        只有同时满足以下条件才保护：
+        - appid 本身不在直接拥有集合里；
+        - 本地 app_meta 缓存标明它是某个已直接拥有基础游戏的 DLC。
+        """
+        owned = owned if owned is not None else self.owned_appids()
+        if appid in owned:
+            return False
+        meta = self.repos.app_meta.get(appid)
+        if meta and meta["app_type"] == "dlc" and meta["fullgame_appid"] in owned:
+            return True
+        parent = self.repos.app_meta.dlc_fullgame_map().get(appid)
+        return parent is not None and parent in owned
+
+    def _refresh_dlc_catalog(
+        self, owned: Set[int], *, cancel_check: Optional[Callable[[], None]] = None
+    ) -> None:
+        """按已拥有基础游戏查询其 DLC 清单并缓存（失败仅告警，不中断同步）。"""
+        stale = self.repos.app_meta.stale_appids(owned) if owned else []
+        for appid in stale:
+            if cancel_check:
+                cancel_check()
+            try:
+                meta = self.scanner.store_api.get_app_meta(appid)
+            except Exception as exc:  # noqa: BLE001 - 单个游戏元数据失败不影响整体
+                self.scanner._warn(f"查询 AppID {appid} 的 DLC 元数据失败：{exc}")
+                continue
+            self.repos.app_meta.upsert(
+                appid,
+                app_type=meta.app_type,
+                fullgame_appid=meta.fullgame_appid,
+                dlc_appids=meta.dlc_appids,
+            )
+            for dlc in meta.dlc_appids:
+                self.repos.app_meta.upsert(dlc, app_type="dlc", fullgame_appid=appid)
 
     def reprice_quotes(self) -> int:
         """用当前汇率重算数据库内全部可用报价的 ``price_cny``。
@@ -232,6 +295,7 @@ class WishlistService:
         labels = {a.id: a.label for a in accounts}
         quotes_by_appid = self.repos.wishlist.quotes_by_appid()
         names = self._names_by_appid()
+        owned = self.owned_appids()
         decisions: List[AppDecision] = []
         for appid in sorted(members):
             offers = [
@@ -246,6 +310,9 @@ class WishlistService:
                     offers=offers,
                     current_wishlist_account_ids=members.get(appid, []),
                     tolerance_cny=self.tolerance_cny,
+                    owned_appids=owned,
+                    protected_dlc=self.is_protected_dlc(appid, owned),
+                    currency_symbol=CURRENCY_SYMBOLS.get(self.base_currency, self.base_currency + " "),
                 )
             )
         return decisions

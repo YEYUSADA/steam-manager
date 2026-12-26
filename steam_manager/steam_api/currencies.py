@@ -82,6 +82,17 @@ def price_minor_to_major(price_minor: int, currency: str) -> float:
     return price_minor / float(10 ** minor_unit_exponent(currency))
 
 
+# 基准货币展示符号（用于表格、日志、前端价格统一展示）
+CURRENCY_SYMBOLS: Dict[str, str] = {
+    "CNY": "¥", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "KRW": "₩",
+    "RUB": "₽", "UAH": "₴", "KZT": "₸", "TRY": "₺", "HKD": "HK$", "TWD": "NT$",
+    "BRL": "R$", "INR": "₹", "IDR": "Rp", "MYR": "RM", "PHP": "₱", "THB": "฿",
+    "VND": "₫", "MXN": "MX$", "AUD": "A$", "CAD": "C$", "SGD": "S$",
+    "PLN": "zł", "SEK": "kr", "NOK": "kr", "CHF": "CHF ", "ZAR": "R",
+    "AED": "د.إ", "NZD": "NZ$", "CZK": "Kč", "HUF": "Ft",
+}
+
+
 def convert_minor_to_cny(price_minor: int, currency: str, rate_to_cny: float) -> float:
     """把某货币的最小单位价格按 ``1 currency = rate_to_cny CNY`` 折算成人民币（四舍五入到分）。"""
     return round(price_minor_to_major(price_minor, currency) * rate_to_cny, 2)

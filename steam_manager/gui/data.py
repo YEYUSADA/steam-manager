@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import date
+import threading
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from steam_manager import __version__
 from steam_manager.cli.context import AppContext
 from steam_manager.library.aliases import expand_aliases
 from steam_manager.library.resolver import SOURCE_LABELS
-from steam_manager.steam_api.currencies import minor_unit_exponent
+from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS, minor_unit_exponent
 from steam_manager.steam_api.errors import SteamError
 from steam_manager.storage.db import now_iso
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
@@ -18,35 +19,39 @@ BASE_STORE = "https://store.steampowered.com"
 
 IMAGE_TYPES = ("header", "capsule", "capsule_big", "library", "library_hero", "logo")
 
-CURRENCY_SYMBOLS: Dict[str, str] = {
-    "CNY": "¥",
-    "USD": "$",
-    "EUR": "€",
-    "GBP": "£",
-    "JPY": "¥",
-    "KRW": "₩",
-    "RUB": "₽",
-    "UAH": "₴",
-    "KZT": "₸",
-    "TRY": "₺",
-    "HKD": "HK$",
-    "TWD": "NT$",
-    "BRL": "R$",
-    "INR": "₹",
-    "IDR": "Rp",
-    "MYR": "RM",
-    "PHP": "₱",
-    "THB": "฿",
-    "VND": "₫",
-    "MXN": "MX$",
-}
-
 RATE_SOURCE_TEXT: Dict[str, str] = {
     "exchangerate_api": "第三方市场汇率",
     "steam_store": "Steam 区域定价反推（仅降级）",
     "stale_cache": "历史缓存",
     "identity": "基准货币",
 }
+
+SUPPORTED_BASE_CURRENCIES = (
+    "CNY", "USD", "EUR", "GBP", "JPY", "KRW", "HKD", "TWD", "RUB", "TRY",
+    "BRL", "AUD", "CAD", "SGD", "INR", "MYR", "THB", "IDR", "PHP", "VND",
+    "MXN", "PLN", "SEK", "NOK", "CHF", "ZAR", "AED", "NZD", "CZK", "HUF",
+)
+
+
+def base_currency(ctx: AppContext) -> str:
+    """当前汇率基准货币（默认 CNY）。"""
+    return str(ctx.config.get("exchange.base_currency", "CNY") or "CNY").upper()
+
+
+def base_symbol(ctx: AppContext) -> str:
+    """当前基准货币的展示符号（例如 CNY→¥、USD→$）。"""
+    code = base_currency(ctx)
+    return CURRENCY_SYMBOLS.get(code) or (code + " ")
+
+
+_AUTO_REFRESH_LOCK = threading.Lock()
+
+
+def format_base_price(symbol: str, value: Optional[float]) -> str:
+    """格式化基准货币金额，如 ``¥69.93`` / ``$9.99``。"""
+    if value is None:
+        return "—"
+    return f"{symbol}{float(value):.2f}"
 
 
 def image_urls(appid: int) -> Dict[str, str]:
@@ -96,6 +101,13 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
         if item.name and item.appid not in wishlist_names:
             wishlist_names[item.appid] = item.name
     members = ctx.repos.wishlist.wishlist_accounts_by_appid()
+    owned = service.owned_appids()
+    owned_by_appid: Dict[int, List[str]] = {}
+    for game in ctx.repos.library.list_games():
+        if game.account_id in labels and not game.is_family_shared:
+            owned_by_appid.setdefault(game.appid, []).append(labels[game.account_id])
+    symbol = base_symbol(ctx)
+    base = base_currency(ctx)
 
     games: List[Dict[str, Any]] = []
     add_count = 0
@@ -167,6 +179,10 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
                 "actions": actions,
                 "notes": list(decision.notes),
                 "has_actions": bool(actions),
+                "is_owned": appid in owned,
+                "is_unowned_dlc": service.is_protected_dlc(appid, owned),
+                "owned_by": sorted(set(owned_by_appid.get(appid, []))),
+                "base_price_text": format_base_price(symbol, min_price),
             }
         )
 
@@ -192,6 +208,8 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
     return {
         "generated_at": now_iso(),
         "tolerance_cny": service.tolerance_cny,
+        "base": base,
+        "base_symbol": symbol,
         "accounts": [accounts_meta[a.id] for a in accounts],
         "games": games,
         "stats": {
@@ -369,7 +387,7 @@ def build_accounts(ctx: AppContext) -> Dict[str, Any]:
 # ---------------------------------------------------------------------- 汇率
 def build_rates(ctx: AppContext) -> Dict[str, Any]:
     """当前生效的汇率（与 ``rates show`` 一致：只读不联网）。"""
-    base = str(ctx.config.get("exchange.base_currency", "CNY")).upper()
+    base = base_currency(ctx)
     today = date.today().isoformat()
     accounts = ctx.repos.accounts.list_all(enabled_only=True)
     currencies = sorted(
@@ -418,7 +436,15 @@ def build_rates(ctx: AppContext) -> Dict[str, Any]:
                     "is_base": False,
                 }
             )
-    return {"generated_at": now_iso(), "base": base, "today": today, "rows": rows, "has_any": bool(rows)}
+    return {
+        "generated_at": now_iso(),
+        "base": base,
+        "base_symbol": base_symbol(ctx),
+        "supported": list(SUPPORTED_BASE_CURRENCIES),
+        "today": today,
+        "rows": rows,
+        "has_any": bool(rows),
+    }
 
 
 # ---------------------------------------------------------------------- 配置 / 首页
@@ -444,10 +470,22 @@ def build_config(ctx: AppContext) -> Dict[str, Any]:
             "probe_missing_accounts": bool(ctx.config.get("wishlist.probe_missing_accounts", True)),
         },
         "steam_api": {"language": str(ctx.config.get("steam_api.language", "schinese"))},
+        "exchange": {
+            "base_currency": base_currency(ctx),
+            "base_symbol": base_symbol(ctx),
+            "supported_currencies": list(SUPPORTED_BASE_CURRENCIES),
+        },
     }
 
 
-def build_home(ctx: AppContext, active_job: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_home(
+    ctx: AppContext,
+    active_job: Optional[Dict[str, Any]] = None,
+    *,
+    jobs: Optional[List[Dict[str, Any]]] = None,
+    job_summary: Optional[Dict[str, int]] = None,
+    base_symbol: str = "¥",
+) -> Dict[str, Any]:
     """首页概览：账号/愿望单/游戏库/汇率关键数字 + 最近审计 + 最近任务。"""
     accounts_payload = build_accounts(ctx)
     wishlist_payload = build_wishlist(ctx)
@@ -478,6 +516,9 @@ def build_home(ctx: AppContext, active_job: Optional[Dict[str, Any]] = None) -> 
         },
         "audit": wishlist_payload["audit"][:12],
         "active_job": active_job,
+        "jobs": jobs if jobs is not None else [],
+        "job_summary": job_summary or {},
+        "base_symbol": base_symbol,
     }
 
 
@@ -569,13 +610,21 @@ def search_store(ctx: AppContext, query: str, limit: int = 24) -> Dict[str, Any]
     return {"query": q, "items": results, "messages": messages}
 
 
-def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -> Dict[str, Any]:
+def build_store_compare(
+    ctx: AppContext,
+    appid: int,
+    *,
+    refresh: bool = False,
+    auto: bool = False,
+) -> Dict[str, Any]:
     """商店页比价侧栏：某游戏在各账号钱包地区的价格 / 最低价 / 目标账号 / 愿望单状态。
 
     Args:
         ctx: 应用上下文
         appid: 游戏 AppID
-        refresh: True 时实时抓取各账号地区报价并更新本地缓存（较慢），False 只读本地已有报价
+        refresh: True 时强制实时抓取各账号地区报价并更新本地缓存
+        auto: True 时进入游戏页自动触发；若近 10 分钟内已覆盖全部账号报价则复用缓存，
+              否则自动联网检索（无需用户手动点“查询各区价格”）
     """
     appid = int(appid)
     accounts = ctx.repos.accounts.list_all(enabled_only=True)
@@ -584,37 +633,49 @@ def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -
     service = ctx.wishlist_service()
     errors: List[str] = []
 
-    if refresh:
-        currencies = {str(a.wallet_currency).upper() for a in accounts if a.wallet_currency}
-        if currencies:
-            service.scanner.rates.refresh_daily(currencies)
-        ts = now_iso()
-        quotes = []
-        for account in accounts:
-            country = account.country_code
-            if not country:
-                continue
+    def _fresh_quotes() -> bool:
+        existing = ctx.repos.wishlist.quotes_by_appid().get(appid, [])
+        quoted_ids = {q.account_id for q in existing if q.account_id in labels}
+        needed = {a.id for a in accounts if a.country_code}
+        cutoff = (datetime.now() - timedelta(minutes=10)).isoformat(sep=" ")
+        return bool(needed <= quoted_ids) and all(
+            (q.quoted_at or "") >= cutoff for q in existing if q.account_id in needed
+        )
+
+    with _AUTO_REFRESH_LOCK:
+        if auto and not refresh:
+            refresh = not _fresh_quotes()
+        if refresh:
+            currencies = {str(a.wallet_currency).upper() for a in accounts if a.wallet_currency}
+            if currencies:
+                service.scanner.rates.refresh_daily(currencies)
+            ts = now_iso()
+            quotes = []
+            for account in accounts:
+                country = account.country_code
+                if not country:
+                    continue
+                try:
+                    prices = ctx.store_api.get_prices_bulk(
+                        [appid], country, default_currency=account.wallet_currency
+                    )
+                except SteamError as exc:
+                    errors.append(f"[{account.label}] 查询价格失败：{exc}")
+                    continue
+                quotes.append(
+                    service.scanner._build_quote(
+                        account, appid, prices.get(appid), source="store_compare", ts=ts
+                    )
+                )
+            if quotes:
+                ctx.repos.wishlist.upsert_quotes(quotes)
             try:
-                prices = ctx.store_api.get_prices_bulk(
-                    [appid], country, default_currency=account.wallet_currency
-                )
+                names = ctx.store_api.get_localized_names([appid])
             except SteamError as exc:
-                errors.append(f"[{account.label}] 查询价格失败：{exc}")
-                continue
-            quotes.append(
-                service.scanner._build_quote(
-                    account, appid, prices.get(appid), source="store_compare", ts=ts
-                )
-            )
-        if quotes:
-            ctx.repos.wishlist.upsert_quotes(quotes)
-        try:
-            names = ctx.store_api.get_localized_names([appid])
-        except SteamError as exc:
-            names = {}
-            errors.append(f"获取游戏名称失败：{exc}")
-        if names:
-            ctx.repos.app_names.upsert_many(names)
+                names = {}
+                errors.append(f"获取游戏名称失败：{exc}")
+            if names:
+                ctx.repos.app_names.upsert_many(names)
 
     zh_names = ctx.repos.app_names.all_names()
     name = zh_names.get(appid) or ""
@@ -631,16 +692,16 @@ def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -
         i for i in ctx.repos.wishlist.wishlist_accounts_by_appid().get(appid, []) if i in labels
     ]
     offers_raw = [service._offer(labels[q.account_id], q) for q in quotes_all]
-    decision = (
-        plan_app_decision(
-            appid=appid,
-            game_name=name or None,
-            offers=offers_raw,
-            current_wishlist_account_ids=members,
-            tolerance_cny=service.tolerance_cny,
-        )
-        if offers_raw
-        else None
+    owned = service.owned_appids()
+    decision = plan_app_decision(
+        appid=appid,
+        game_name=name or None,
+        offers=offers_raw,
+        current_wishlist_account_ids=members,
+        tolerance_cny=service.tolerance_cny,
+        owned_appids=owned,
+        protected_dlc=service.is_protected_dlc(appid, owned),
+        currency_symbol=base_symbol(ctx),
     )
     min_price = decision.min_price_cny if decision else None
     target_ids = set(decision.target_account_ids) if decision else set()
@@ -683,6 +744,11 @@ def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -
     return {
         "appid": appid,
         "name": name or f"App {appid}",
+        "base": base_currency(ctx),
+        "base_symbol": base_symbol(ctx),
+        "is_owned": appid in owned,
+        "is_unowned_dlc": service.is_protected_dlc(appid, owned),
+        "owned_price_text": format_base_price(base_symbol(ctx), min_price),
         "images": image_urls(appid),
         "store_url": f"{BASE_STORE}/app/{appid}/",
         "tolerance_cny": service.tolerance_cny,
@@ -700,6 +766,7 @@ def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -
         "notes": list(decision.notes) if decision else [],
         "quoted_at": quoted_at,
         "refreshed": bool(refresh),
+        "auto": bool(auto),
         "errors": errors,
     }
 

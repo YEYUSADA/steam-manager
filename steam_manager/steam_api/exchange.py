@@ -78,9 +78,14 @@ class ExchangeRateService:
         self.base = str(config.get("exchange.base_currency", "CNY")).upper()
         self.providers: List[str] = list(config.get("exchange.providers", ["exchangerate_api", "steam_store"]))
         self.reference_appid = int(config.get("exchange.reference_appid", 620))
-        self.third_party_url = str(
+        configured_url = str(
             config.get("exchange.exchangerate_api_url", "https://open.er-api.com/v6/latest/CNY")
         )
+        # 默认接口按基准货币动态拼接 /latest/<BASE>；用户自定义 URL 中含 /CNY 时同步替换
+        if configured_url == "https://open.er-api.com/v6/latest/CNY":
+            self.third_party_url = f"https://open.er-api.com/v6/latest/{self.base}"
+        else:
+            self.third_party_url = configured_url.replace("/latest/CNY", f"/latest/{self.base}")
         self.rates_dao = rates_dao
         self.store_api = store_api
         self.third_party_http = third_party_http
@@ -164,16 +169,18 @@ class ExchangeRateService:
         Raises:
             SteamError: 参考游戏在国区不可售/无价格，无法建立基准。
         """
-        ref_cny = self.store_api.get_price(self.reference_appid, "cn")
+        base_country = COUNTRY_BY_CURRENCY.get(self.base, "cn")
+        ref_base = self.store_api.get_price(self.reference_appid, base_country)
         if (
-            not ref_cny.available
-            or not ref_cny.price_minor
-            or (ref_cny.currency or "").upper() != self.base
+            not ref_base.available
+            or not ref_base.price_minor
+            or (ref_base.currency or "").upper() != self.base
         ):
             raise SteamError(
-                f"参考游戏 {self.reference_appid} 在国区不可用（锁区/免费/接口变更），无法反推 Steam 汇率"
+                f"参考游戏 {self.reference_appid} 在基准货币 {self.base} 对应地区不可用（锁区/免费/接口变更），"
+                "无法反推 Steam 汇率"
             )
-        cny_major = price_minor_to_major(ref_cny.price_minor, self.base)
+        base_major = price_minor_to_major(ref_base.price_minor, self.base)
         found: Dict[str, float] = {}
         for currency in sorted(currencies):
             country = COUNTRY_BY_CURRENCY.get(currency)
@@ -186,7 +193,7 @@ class ExchangeRateService:
                 # 实际货币与预期不符（例如 EUR 区返回了其他货币），跳过避免写入错误汇率
                 continue
             quote_major = price_minor_to_major(info.price_minor, currency)
-            rate = cny_major / quote_major
+            rate = base_major / quote_major
             if 1e-6 < rate < 1e6:
                 found[currency] = rate
         if not found:
@@ -279,7 +286,7 @@ class ExchangeRateService:
         return None
 
     def convert_to_cny(self, price_minor: Optional[int], currency: Optional[str]) -> Optional[float]:
-        """把某货币最小单位价格折算为 CNY；汇率缺失时返回 None。
+        """把某货币最小单位价格折算为基准货币；汇率缺失时返回 None。
 
         Args:
             price_minor: 最小货币单位价格
@@ -294,3 +301,5 @@ class ExchangeRateService:
         if quote is None:
             return None
         return convert_minor_to_cny(price_minor, currency, quote.rate)
+
+    convert_to_base = convert_to_cny

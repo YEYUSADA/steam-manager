@@ -480,12 +480,49 @@ def test_gui_password_login_and_auto_bind_endpoints(tmp_path, sample_loginusers,
         raw = json.dumps(cur, ensure_ascii=False)
         assert "jwt-store" not in raw and API_KEY not in raw and "pw" not in raw
 
-        # 已保存 Cookie 后可直接自动绑定
-        status, bound = http_json(srv, "/api/accounts/alt/auto-bind", method="POST", body={"create_api_key": True})
+        # 已保存 Cookie 后可直接自动绑定；创建 API Key 必须用户填写域名
+        status, err = http_json(srv, "/api/accounts/alt/auto-bind", method="POST", body={"create_api_key": True})
+        assert status == 400 and "域名" in err["error"]
+        status, bound = http_json(
+            srv, "/api/accounts/alt/auto-bind", method="POST",
+            body={"create_api_key": True, "api_key_domain": "steam-manager.local"},
+        )
         assert status == 200 and bound["steam_id64"] == SID and bound["has_web_api_key"] is True
         assert bound["api_key_created"] is True
         status, err = http_json(srv, "/api/accounts/ghost/auto-bind", method="POST", body={})
         assert status == 404
+    finally:
+        srv.close()
+
+
+def test_gui_login_reset_returns_to_empty_prompt(tmp_path, sample_loginusers, monkeypatch):
+    config_path = _config_with_steam(tmp_path, sample_loginusers)
+    from steam_manager.gui.server import create_gui_server
+    from tests.test_gui import http_json
+
+    srv = create_gui_server(config_path, host="127.0.0.1", port=0).start_background()
+
+    def fail_login(self, *args, **kwargs):
+        raise PasswordLoginError("密码错误（x-eresult=5）")
+
+    monkeypatch.setattr(SteamPasswordLogin, "login", fail_login)
+    try:
+        status, _ = http_json(srv, "/api/login/password", method="POST", body={
+            "label": "alt", "account_name": "alice", "password": "wrong-pw", "auto_bind": True
+        })
+        assert status == 200
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, cur = http_json(srv, "/api/login/password/status")
+            if not cur["active"] and cur["error"]:
+                break
+            time.sleep(0.05)
+        assert cur["error"] and cur["state"] == "登录失败"
+        status, res = http_json(srv, "/api/login/reset", method="POST", body={})
+        assert status == 200
+        assert res["password"]["active"] is False and res["password"]["error"] is None
+        assert res["password"]["result"] is None and res["password"]["state"] == ""
+        assert res["qr"]["active"] is False and res["qr"]["error"] is None
     finally:
         srv.close()
 
@@ -502,6 +539,8 @@ def test_gui_static_includes_password_login_ui(tmp_path, sample_loginusers):
         text = js.decode("utf-8")
         assert "账号密码登录" in text and "/api/login/password" in text
         assert "授权自动获取并绑定账号信息" in text
+        assert "passDomain" in text and "Web API Key 域名" in text
+        assert "unifiedTabQr" in text and "unifiedTabPass" in text
         status, css = http_json(srv, "/static/style.css")
         assert status == 200 and b".login-tabs" in css
     finally:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from steam_manager.storage.db import Database, now_iso
@@ -624,6 +625,80 @@ class AppNameDAO:
         return len(names)
 
 
+class AppMetaDAO:
+    """app_meta 表访问：应用类型与 DLC 归属缓存。"""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def get(self, appid: int) -> Optional[Dict[str, Any]]:
+        """读取单个 AppID 的元数据；不存在返回 None。"""
+        row = self.db.conn.execute(
+            "SELECT appid, app_type, fullgame_appid, dlc_appids, updated_at FROM app_meta WHERE appid = ?",
+            (int(appid),),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            dlc = json.loads(row["dlc_appids"] or "[]")
+        except (TypeError, ValueError):
+            dlc = []
+        return {
+            "appid": int(row["appid"]),
+            "app_type": str(row["app_type"] or ""),
+            "fullgame_appid": int(row["fullgame_appid"]) if row["fullgame_appid"] is not None else None,
+            "dlc_appids": [int(x) for x in dlc if str(x).isdigit()],
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def upsert(
+        self,
+        appid: int,
+        *,
+        app_type: str = "",
+        fullgame_appid: Optional[int] = None,
+        dlc_appids: Optional[Iterable[int]] = None,
+    ) -> None:
+        """写入或更新一条应用元数据。"""
+        ts = now_iso()
+        dlc_list = sorted({int(x) for x in (dlc_appids or [])})
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_meta (appid, app_type, fullgame_appid, dlc_appids, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(appid) DO UPDATE SET
+                    app_type = excluded.app_type,
+                    fullgame_appid = COALESCE(excluded.fullgame_appid, app_meta.fullgame_appid),
+                    dlc_appids = excluded.dlc_appids,
+                    updated_at = excluded.updated_at
+                """,
+                (int(appid), str(app_type or ""), fullgame_appid, json.dumps(dlc_list), ts),
+            )
+
+    def dlc_fullgame_map(self) -> Dict[int, int]:
+        """返回 ``{dlc_appid: 基础游戏 appid}``（来自缓存的 DLC 归属）。"""
+        result: Dict[int, int] = {}
+        rows = self.db.conn.execute(
+            "SELECT appid, fullgame_appid FROM app_meta WHERE fullgame_appid IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            result[int(row["appid"])] = int(row["fullgame_appid"])
+        return result
+
+    def stale_appids(self, appids: Iterable[int], *, max_age_days: int = 7) -> List[int]:
+        """返回需要联网刷新的 AppID（无记录或缓存已过期）。"""
+        cutoff = (datetime.now() - timedelta(days=max_age_days)).isoformat(sep=" ")
+        stale: List[int] = []
+        for appid in appids:
+            row = self.db.conn.execute(
+                "SELECT updated_at FROM app_meta WHERE appid = ?", (int(appid),)
+            ).fetchone()
+            if row is None or str(row["updated_at"] or "") < cutoff:
+                stale.append(int(appid))
+        return stale
+
+
 class AuditDAO:
     """audit_log 表访问。"""
 
@@ -762,6 +837,7 @@ class Repositories:
         self.wishlist = WishlistDAO(db)
         self.library = LibraryDAO(db)
         self.app_names = AppNameDAO(db)
+        self.app_meta = AppMetaDAO(db)
         self.audit = AuditDAO(db)
         self.launches = LaunchDAO(db)
         self.settings = SettingsDAO(db)

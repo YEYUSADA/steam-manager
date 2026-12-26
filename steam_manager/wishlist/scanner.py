@@ -62,7 +62,9 @@ class WishlistScanner:
         self._warn = warn or (lambda msg: logger.warning(msg))
 
     # ------------------------------------------------------------------ 扫描
-    def scan_accounts(self, accounts: Sequence[Account]) -> ScanSummary:
+    def scan_accounts(
+        self, accounts: Sequence[Account], *, cancel_check: Optional[Callable[[], None]] = None
+    ) -> ScanSummary:
         """扫描一批账号的愿望单与报价。
 
         单个账号失败只跳过该账号，不影响其余账号。
@@ -73,6 +75,8 @@ class WishlistScanner:
         self.rates.refresh_daily(currencies)
 
         for account in accounts:
+            if cancel_check:
+                cancel_check()
             if not account.country_code:
                 reason = "未配置钱包地区（wallet_country），跳过该账号"
                 summary.skipped.append((account.label, reason))
@@ -136,7 +140,13 @@ class WishlistScanner:
         return summary
 
     # ------------------------------------------------------------------ 补探测
-    def probe_missing(self, accounts: Sequence[Account], appids: Sequence[int]) -> int:
+    def probe_missing(
+        self,
+        accounts: Sequence[Account],
+        appids: Sequence[int],
+        *,
+        cancel_check: Optional[Callable[[], None]] = None,
+    ) -> int:
         """为“愿望单里没有该游戏”的账号补充探测报价（用于发现更便宜地区）。
 
         只对尚无报价记录的 (account, appid) 发起请求；按账号批量调用
@@ -159,6 +169,8 @@ class WishlistScanner:
         ts = now_iso()
         written = 0
         for account in accounts:
+            if cancel_check:
+                cancel_check()
             country = account.country_code
             if not country:
                 continue

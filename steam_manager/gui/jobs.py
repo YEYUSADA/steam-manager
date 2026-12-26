@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -13,11 +14,12 @@ from typing import Any, Callable, Dict, List, Optional
 from rich.console import Console
 
 from steam_manager.cli.context import AppContext
-from steam_manager.gui.data import RATE_SOURCE_TEXT, format_local_price
+from steam_manager.gui.data import RATE_SOURCE_TEXT, base_symbol, format_local_price
 from steam_manager.library.localizer import AppNameLocalizer
 from steam_manager.steam_api.errors import SteamError
 from steam_manager.storage.db import now_iso
 from steam_manager.switcher import elevation
+from steam_manager.switcher import installed as game_installed
 from steam_manager.switcher.paths import steam_exe_path
 from steam_manager.wishlist.comparator import (
     ACTION_ADD,
@@ -27,27 +29,51 @@ from steam_manager.wishlist.comparator import (
 )
 
 JobRunner = Callable[[AppContext, "Job"], Optional[Dict[str, Any]]]
+logger = logging.getLogger(__name__)
+
+
+class JobBusyError(RuntimeError):
+    """已有任务正在执行（兼容旧接口；现在任务改为入队而非拒绝）。"""
+
+
+class JobCancelledError(RuntimeError):
+    """任务被用户主动终止。"""
 
 
 @dataclass
 class Job:
-    """一次后台任务（日志行 + 结果 + 状态）。"""
+    """一次后台任务（日志行 + 进度 + 结果 + 状态）。
+
+    status: queued / running / cancelling / success / failed / cancelled
+    """
 
     id: str
     kind: str
     title: str
-    status: str = "running"  # running / success / failed
+    status: str = "queued"
     lines: List[Dict[str, str]] = field(default_factory=list)
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     created_at: str = field(default_factory=now_iso)
+    started_at: Optional[str] = None
     finished_at: Optional[str] = None
+    progress: int = 0
+    progress_text: str = ""
+    cancel_requested: bool = False
+    needs_confirm: bool = False
+    confirm_message: str = ""
+    queue_position: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _confirm_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _confirm_value: Optional[bool] = None
+    _runner: Any = field(default=None, repr=False)
 
     def log(self, text: str, level: str = "info") -> None:
-        """追加一行日志（level: info / success / warn / error）。"""
+        """追加一行日志，并同步写入带时间戳的后台运行日志（cmd 窗口 + 日志文件）。"""
+        now = datetime.now()
         line = {
-            "time": datetime.now().strftime("%H:%M:%S"),
+            "time": now.strftime("%H:%M:%S"),
             "level": level,
             "text": str(text),
         }
@@ -55,10 +81,79 @@ class Job:
             self.lines.append(line)
             if len(self.lines) > 2000:
                 del self.lines[:500]
+        log_level = {"warn": logging.WARNING, "error": logging.ERROR, "success": logging.INFO}.get(
+            level, logging.INFO
+        )
+        logger.log(log_level, "[%s] %s", self.title, text)
 
     def warn(self, text: str) -> None:
         """告警回调（传给业务服务的 warn 参数）。"""
         self.log(text, "warn")
+
+    def set_progress(self, percent: int, text: str = "") -> None:
+        """更新任务进度（0~100）与进度说明。"""
+        with self._lock:
+            self.progress = max(0, min(100, int(percent)))
+            if text:
+                self.progress_text = text
+
+    def check_cancel(self) -> None:
+        """在耗时循环中执行协作式取消检查。
+
+        Raises:
+            JobCancelledError: 用户已请求终止任务。
+        """
+        if self._cancel_event.is_set() or self.cancel_requested:
+            raise JobCancelledError("任务已被用户终止")
+
+    def wait_or_cancel(self, seconds: float, interval: float = 0.2) -> bool:
+        """等待一段时间；被终止时立即返回 False。"""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < deadline:
+            self.check_cancel()
+            if self._cancel_event.wait(min(interval, max(0.0, deadline - time.monotonic()))):
+                self.check_cancel()
+        self.check_cancel()
+        return True
+
+    def request_confirmation(self, message: str, *, timeout: float = 600.0) -> Optional[bool]:
+        """暂停任务等待用户在任务队列窗口确认（如“未下载游戏，是否下载”）。
+
+        Returns:
+            True=用户确认，False=用户拒绝，None=超时或任务被终止。
+        """
+        with self._lock:
+            self.needs_confirm = True
+            self.confirm_message = message
+            self.progress_text = "等待用户确认"
+            self._confirm_event.clear()
+            self._confirm_value = None
+        self.log(message, "warn")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._cancel_event.wait(0.2):
+                self.check_cancel()
+            if self._confirm_event.is_set():
+                with self._lock:
+                    value = self._confirm_value
+                    self.needs_confirm = False
+                    self.confirm_message = ""
+                    self._confirm_event.clear()
+                    self._confirm_value = None
+                return value
+        with self._lock:
+            self.needs_confirm = False
+            self.confirm_message = ""
+        return None
+
+    def submit_confirmation(self, value: bool) -> bool:
+        """提交用户确认结果。"""
+        with self._lock:
+            if not self.needs_confirm:
+                return False
+            self._confirm_value = bool(value)
+            self._confirm_event.set()
+            return True
 
     def snapshot(self) -> Dict[str, Any]:
         """可 JSON 序列化的状态快照。"""
@@ -73,30 +168,34 @@ class Job:
             "result": self.result,
             "error": self.error,
             "created_at": self.created_at,
+            "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "progress": self.progress,
+            "progress_text": self.progress_text,
+            "cancel_requested": self.cancel_requested,
+            "needs_confirm": self.needs_confirm,
+            "confirm_message": self.confirm_message,
+            "queue_position": self.queue_position,
         }
 
 
-class JobBusyError(RuntimeError):
-    """已有任务正在执行。"""
-
-
 class JobManager:
-    """后台任务管理器：同一时刻只允许一个任务运行，保留最近若干条历史。"""
+    """后台任务队列：提交即入队，串行执行（避免并发修改 Steam 状态），支持取消与进度查询。"""
 
-    def __init__(self, config_path: Optional[Path], max_jobs: int = 30) -> None:
+    def __init__(self, config_path: Optional[Path], max_jobs: int = 60) -> None:
         self._config_path = config_path
         self._max_jobs = max(1, int(max_jobs))
         self._lock = threading.RLock()
         self._jobs: Dict[str, Job] = {}
         self._order: List[str] = []
+        self._pending: List[str] = []
         self._active: Optional[Job] = None
         self._seq = 0
 
     def active_snapshot(self) -> Optional[Dict[str, Any]]:
         """正在运行的任务快照；没有则返回 None。"""
         with self._lock:
-            if self._active is not None and self._active.status == "running":
+            if self._active is not None and self._active.status in ("running", "cancelling"):
                 return self._active.snapshot()
             return None
 
@@ -110,28 +209,87 @@ class JobManager:
         """最近的任务列表（新的在前）。"""
         with self._lock:
             jobs = [self._jobs[job_id] for job_id in reversed(self._order) if job_id in self._jobs]
+            for index, job_id in enumerate(self._pending, start=1):
+                job = self._jobs.get(job_id)
+                if job is not None:
+                    job.queue_position = index
         return [job.snapshot() for job in jobs]
 
-    def submit(self, kind: str, title: str, runner: JobRunner) -> Dict[str, Any]:
-        """提交一个后台任务。
-
-        Raises:
-            JobBusyError: 已有任务在运行。
-        """
+    def summary(self) -> Dict[str, int]:
+        """任务队列概览统计。"""
         with self._lock:
-            if self._active is not None and self._active.status == "running":
-                raise JobBusyError(f"已有任务正在执行：{self._active.title}，请等待它结束")
+            jobs = [self._jobs[jid] for jid in self._order if jid in self._jobs]
+        return {
+            "total": len(jobs),
+            "queued": sum(1 for j in jobs if j.status == "queued"),
+            "running": sum(1 for j in jobs if j.status in ("running", "cancelling")),
+            "success": sum(1 for j in jobs if j.status == "success"),
+            "failed": sum(1 for j in jobs if j.status == "failed"),
+            "cancelled": sum(1 for j in jobs if j.status == "cancelled"),
+        }
+
+    def submit(self, kind: str, title: str, runner: JobRunner) -> Dict[str, Any]:
+        """把任务加入队列；若无正在执行的任务则立即启动。"""
+        with self._lock:
             self._seq += 1
-            job = Job(id=f"j{self._seq:04d}-{int(time.time())}", kind=kind, title=title)
+            job = Job(id=f"j{self._seq:04d}-{int(time.time())}", kind=kind, title=title, _runner=runner)
             self._jobs[job.id] = job
             self._order.append(job.id)
-            self._active = job
+            self._pending.append(job.id)
+            job.queue_position = len(self._pending)
+            job.log(f"任务已加入队列（当前排队第 {job.queue_position} 位）")
             while len(self._order) > self._max_jobs:
                 old_id = self._order.pop(0)
                 self._jobs.pop(old_id, None)
-        thread = threading.Thread(target=self._run, args=(job, runner), name=f"job-{kind}", daemon=True)
-        thread.start()
-        return job.snapshot()
+                if old_id in self._pending:
+                    self._pending.remove(old_id)
+            self._pump_locked()
+            return job.snapshot()
+
+    def cancel(self, job_id: str) -> Dict[str, Any]:
+        """取消排队中的任务，或请求终止正在运行的任务。"""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(f"任务不存在：{job_id}")
+            if job.status == "queued":
+                if job_id in self._pending:
+                    self._pending.remove(job_id)
+                job.cancel_requested = True
+                job.status = "cancelled"
+                job.finished_at = now_iso()
+                job.queue_position = 0
+                job.log("任务已在队列中取消（未开始执行）", "warn")
+                return job.snapshot()
+            if job.status in ("running", "cancelling"):
+                job.cancel_requested = True
+                job._cancel_event.set()
+                job._confirm_event.set()
+                if job.status != "cancelling":
+                    job.status = "cancelling"
+                    job.log("收到终止指令，正在安全中止当前步骤…", "warn")
+                return job.snapshot()
+            return job.snapshot()
+
+    def _pump_locked(self) -> None:
+        """在所有排队任务中启动下一个（调用方需持有 self._lock）。"""
+        if self._active is not None and self._active.status in ("running", "cancelling"):
+            return
+        while self._pending:
+            job_id = self._pending.pop(0)
+            job = self._jobs.get(job_id)
+            if job is None or job.status != "queued":
+                continue
+            job.queue_position = 0
+            job.status = "running"
+            job.started_at = now_iso()
+            job.log("开始执行任务…")
+            self._active = job
+            runner = job._runner
+            job._runner = None
+            threading.Thread(target=self._run, args=(job, runner), name=f"job-{job.kind}", daemon=True).start()
+            return
+        self._active = None
 
     def _run(self, job: Job, runner: JobRunner) -> None:
         """在后台线程中创建独立 AppContext 执行任务。"""
@@ -142,17 +300,25 @@ class JobManager:
             )
             ctx = AppContext.create(self._config_path, console=quiet)
             ctx.warn = job.warn  # type: ignore[method-assign] - 实例属性覆盖默认 warn（写入日志）
+            job.check_cancel()
             result = runner(ctx, job)
+            job.check_cancel()
             if isinstance(result, dict):
                 job.result = result
             job.status = "success"
+            job.set_progress(100, "已完成")
             job.log("任务完成。", "success")
+        except JobCancelledError:
+            job.status = "cancelled"
+            job.error = "任务已被用户终止"
+            job.log("任务已终止。", "warn")
         except Exception as exc:  # noqa: BLE001 - 任何异常都要变成任务失败而不是线程崩溃
             job.error = str(exc) or type(exc).__name__
             job.status = "failed"
             job.log(job.error, "error")
         finally:
             job.finished_at = now_iso()
+            job.needs_confirm = False
             if ctx is not None:
                 try:
                     ctx.close()
@@ -160,6 +326,7 @@ class JobManager:
                     pass
             with self._lock:
                 self._active = None
+                self._pump_locked()
 
 
 # ---------------------------------------------------------------------- 任务实现
@@ -169,13 +336,17 @@ def job_wishlist_sync(
     """愿望单扫描 + 比价 + 计划（dry_run）或真正执行增删。"""
     service = ctx.wishlist_service()
     mode = "预览比价（DRY-RUN，不修改 Steam）" if dry_run else "执行愿望单增删（会真正修改 Steam 愿望单）"
+    symbol = base_symbol(ctx)
+    job.set_progress(5, "准备扫描愿望单")
     job.log(
-        f"开始{mode}；容差 ¥{service.tolerance_cny:.2f}；每请求随机延迟 "
+        f"开始{mode}；容差 {symbol}{service.tolerance_cny:.2f}；每请求随机延迟 "
         f"{ctx.retry_policy.min_delay:g}–{ctx.retry_policy.max_delay:g} 秒，失败最多重试 {ctx.retry_policy.max_retries} 次"
     )
     if force_rates:
         job.log("已请求强制刷新今日汇率（ignore 今日缓存）")
-    outcome = service.sync(dry_run=dry_run, force_rates=force_rates)
+    outcome = service.sync(dry_run=dry_run, force_rates=force_rates, cancel_check=job.check_cancel)
+    job.check_cancel()
+    job.set_progress(45, "扫描完成，正在生成比价决策")
     summary = outcome.scan
     scanned_text = "、".join(
         f"{label}({summary.item_counts.get(label, 0)})" for label in summary.scanned
@@ -186,9 +357,12 @@ def job_wishlist_sync(
 
     labels = {a.id: a.label for a in ctx.repos.accounts.list_all()}
     add_planned = remove_planned = 0
-    for decision in outcome.decisions:
+    decisions_total = max(1, len(outcome.decisions))
+    for index, decision in enumerate(outcome.decisions, start=1):
+        job.check_cancel()
+        job.set_progress(45 + int(35 * index / decisions_total), f"比价决策 {index}/{decisions_total}")
         name = decision.game_name or f"App {decision.appid}"
-        min_price = f"¥{decision.min_price_cny:.2f}" if decision.min_price_cny is not None else "-"
+        min_price = f"{symbol}{decision.min_price_cny:.2f}" if decision.min_price_cny is not None else "-"
         targets = "、".join(labels.get(i, f"#{i}") for i in decision.target_account_ids) or "无"
         action_text = "、".join(
             f"{'+' if a.action == ACTION_ADD else '-'} {a.account_label}" for a in decision.actions
@@ -201,6 +375,7 @@ def job_wishlist_sync(
 
     execution = outcome.execution
     planned = execution.planned if execution else []
+    job.set_progress(85, "等待执行增删" if not dry_run else "即将完成")
     if not planned:
         job.log("无需执行任何增删操作：当前愿望单已满足比价规则，或没有可用报价。", "success")
         return {
@@ -214,9 +389,11 @@ def job_wishlist_sync(
         }
 
     if dry_run:
-        for action in planned:
+        for index, action in enumerate(planned, start=1):
+            job.check_cancel()
+            job.set_progress(80 + int(20 * index / max(1, len(planned))), f"生成计划 {index}/{len(planned)}")
             mark = "+ 添加" if action.action == ACTION_ADD else "- 移除"
-            price = f"¥{action.price_cny:.2f}" if action.price_cny is not None else "-"
+            price = f"{symbol}{action.price_cny:.2f}" if action.price_cny is not None else "-"
             job.log(f"计划：{mark} [{action.account_label}] {action.game_name or 'App ' + str(action.appid)}（报价 {price}）")
         job.log(f"DRY-RUN 共计划 {len(planned)} 条操作（未修改 Steam）；可点“执行增删”应用到 Steam。", "success")
         return {
@@ -282,7 +459,9 @@ def job_wishlist_add(
 
     ts = now_iso()
     quotes = []
-    for account in accounts:
+    for index, account in enumerate(accounts, start=1):
+        job.check_cancel()
+        job.set_progress(10 + int(60 * index / len(accounts)), f"查询 {account.label} 报价")
         try:
             prices = ctx.store_api.get_prices_bulk(
                 [appid], account.country_code, default_currency=account.wallet_currency
@@ -295,10 +474,11 @@ def job_wishlist_add(
         region = (account.country_code or "").upper() or "-"
         if quote.is_available and quote.price_minor is not None:
             local = format_local_price(quote.currency, quote.price_minor)
-            cny = f"¥{quote.price_cny:.2f}" if quote.price_cny is not None else "汇率缺失"
+            cny = f"{base_symbol(ctx)}{quote.price_cny:.2f}" if quote.price_cny is not None else "汇率缺失"
             job.log(f"  {account.label}（{region} {account.wallet_currency or '-'}）：{local} ≈ {cny}")
         else:
             job.log(f"  {account.label}（{region}）：锁区/不可售或无价格")
+    job.set_progress(75, "报价查询完成，正在比价")
     if not quotes:
         raise RuntimeError("未能查询到任何地区的价格，请检查网络/代理配置")
     ctx.repos.wishlist.upsert_quotes(quotes)
@@ -319,7 +499,7 @@ def job_wishlist_add(
     target_labels = [labels[i] for i in decision.target_account_ids if i in labels]
     min_price = decision.min_price_cny
     job.log(
-        f"最低价 ¥{min_price:.2f}；符合容差 ¥{service.tolerance_cny:.2f} 的低价区账号："
+        f"最低价 {base_symbol(ctx)}{min_price:.2f}；符合容差 {base_symbol(ctx)}{service.tolerance_cny:.2f} 的低价区账号："
         + "、".join(target_labels)
     )
 
@@ -341,7 +521,8 @@ def job_wishlist_add(
 
     for action in add_actions:
         job.log(f"准备添加：[{action.account_label}] {action.reason}")
-    execution = service.executor.execute(add_actions, dry_run=False)
+    execution = service.executor.execute(add_actions, dry_run=False, cancel_check=job.check_cancel)
+    job.set_progress(95, "写入愿望单完成")
     added = [a.account_label for a in execution.succeeded]
     for action in execution.succeeded:
         job.log(f"✓ 已添加到 [{action.account_label}] 的 Steam 愿望单", "success")
@@ -399,7 +580,7 @@ def job_wishlist_remove(ctx: AppContext, job: Job, *, appid: int) -> Dict[str, A
         for account_id in members
     ]
     job.log(f"从 {len(actions)} 个账号的愿望单移除 {game_name}（AppID {appid}）：{'、'.join(a.account_label for a in actions)}")
-    execution = service.executor.execute(actions, dry_run=False)
+    execution = service.executor.execute(actions, dry_run=False, cancel_check=job.check_cancel)
     removed = [a.account_label for a in execution.succeeded]
     for action in execution.succeeded:
         job.log(f"✓ 已从 [{action.account_label}] 的愿望单移除", "success")
@@ -424,8 +605,11 @@ def job_library_scan(ctx: AppContext, job: Job) -> Dict[str, Any]:
     accounts = ctx.repos.accounts.list_all(enabled_only=True)
     if not accounts:
         raise RuntimeError("没有启用的账号，请先在“账号”页添加账号")
+    job.set_progress(5, "扫描直接拥有游戏")
     job.log(f"扫描 {len(accounts)} 个账号的直接拥有游戏（IPlayerService/GetOwnedGames）…")
     result = ctx.library_scanner().scan_accounts(accounts)
+    job.check_cancel()
+    job.set_progress(35, "扫描家庭共享库")
     if result.scanned:
         counts = "、".join(f"{label}({result.game_counts.get(label, 0)})" for label in result.scanned)
         job.log(f"直接拥有游戏已更新：{counts}", "success")
@@ -445,6 +629,8 @@ def job_library_scan(ctx: AppContext, job: Job) -> Dict[str, Any]:
             "家庭库扫描未产出记录：请确认各账号已扫码登录（用于 Steam 家庭组接口）且确实已加入 Steam 家庭组"
         )
 
+    job.check_cancel()
+    job.set_progress(65, "补全中文名")
     localized: Dict[str, int] = {"requested": 0, "updated": 0}
     if ctx.repos.library.list_games():
         job.log("补全游戏中文名称（商店接口，用于中文展示与搜索）…")
@@ -484,9 +670,11 @@ def job_rates_refresh(ctx: AppContext, job: Job) -> Dict[str, Any]:
     rows = [refreshed[c] for c in targets if c in refreshed]
     if not rows:
         raise RuntimeError("未获取到任何汇率（请检查网络/代理配置）")
-    for quote in rows:
+    for index, quote in enumerate(rows, start=1):
+        job.check_cancel()
+        job.set_progress(10 + int(50 * index / len(rows)), f"处理 {quote.currency}")
         suffix = "（历史缓存）" if quote.stale and quote.source != "identity" else ""
-        job.log(f"{quote.currency}: 1 {quote.currency} = {quote.rate:.6f} CNY｜{RATE_SOURCE_TEXT.get(quote.source, quote.source)}{suffix}")
+        job.log(f"{quote.currency}: 1 {quote.currency} = {quote.rate:.6f} {base}｜{RATE_SOURCE_TEXT.get(quote.source, quote.source)}{suffix}")
     stale = [q.currency for q in rows if q.stale and q.source != "identity"]
     if stale:
         job.warn("以下货币未能获取今日汇率，正在使用历史缓存：" + "、".join(stale))
@@ -564,16 +752,42 @@ def job_launch(ctx: AppContext, job: Job, *, appid: int, account_label: str) -> 
             "message": f"已通过管理员权限启动 {game_name}（账号 {account.label}）",
         }
 
+    job.set_progress(15, "准备切换账号")
     service = ctx.launch_service(notify=lambda message: job.log(message))
     launch_result = service.launch(account, appid, game_name)
+    job.check_cancel()
     mode = "切换账号后启动" if launch_result.switched else "当前账号直接启动"
     job.log(f"已向 Steam 发送启动指令：{game_name}（{mode}）", "success")
-    return {
+    job.set_progress(85, "检查本地安装状态")
+
+    # 未下载的游戏：在已登录对应账号后暂停并询问用户是否下载
+    result: Dict[str, Any] = {
         "appid": appid,
         "account": account.label,
         "name": game_name,
         "elevated": False,
         "switched": launch_result.switched,
         "same_account": launch_result.same_account,
+        "needs_download": False,
+        "download_started": False,
         "message": f"已向 Steam 发送启动指令：{game_name}（账号 {account.label}，{mode}）",
     }
+    if game_installed.is_app_installed(appid, ctx.config, steam_exe=steam_exe):
+        return result
+
+    result["needs_download"] = True
+    confirmed = job.request_confirmation(
+        f"检测到游戏「{game_name}」（AppID {appid}）尚未下载/安装；Steam 已切换到账号 [{account.label}]。"
+        "是否现在下载该游戏？",
+        timeout=600.0,
+    )
+    job.check_cancel()
+    if confirmed is True:
+        game_installed.install_game(appid, ctx.config, steam_exe=steam_exe)
+        job.log(f"已向 Steam 发送下载指令：steam://install/{appid}", "success")
+        result["download_started"] = True
+        result["message"] = f"已切换到账号 [{account.label}]，并开始下载 {game_name}"
+    else:
+        job.log("用户未要求下载该游戏；Steam 已保持登录对应账号。", "warn")
+        result["message"] = f"已切换到账号 [{account.label}]，未下载 {game_name}"
+    return result

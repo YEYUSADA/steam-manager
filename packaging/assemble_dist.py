@@ -6,8 +6,8 @@
 
 产物：
 - ``dist/steam-manager/``：可直接运行的便携版目录（exe + 使用说明 + 开始使用.cmd + 示例配置）
-- ``dist/steam-manager-v0.5.0-win64.zip``：便携版压缩包（解压后双击 开始使用.cmd）
-- ``dist/steam-manager-v0.5.0-source.zip``：源码包（不含任何本地数据/报告/虚拟环境）
+- ``dist/steam-manager-v0.6.0-win64.zip``：便携版压缩包（解压后双击 开始使用.cmd）
+- ``dist/steam-manager-v0.6.0-source.zip``：源码包（不含任何本地数据/报告/虚拟环境）
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 ROOT = Path(__file__).resolve().parent.parent
 # 默认打包 ROOT/dist/steam-manager；可用环境变量指向别处的已构建目录（例如旧目录正被占用时）
 DIST_DIR = Path(os.environ.get("STEAM_MANAGER_DIST_DIR") or (ROOT / "dist" / "steam-manager"))
@@ -64,7 +64,7 @@ def assemble_portable() -> None:
 
 
 def zip_portable() -> Path:
-    """打包便携版目录；压缩包内顶层目录为 steam-manager-v0.5.0-win64。"""
+    """打包便携版目录；压缩包内顶层目录为 steam-manager-v0.6.0-win64。"""
     archive = ROOT / "dist" / f"steam-manager-v{VERSION}-win64.zip"
     top = f"steam-manager-v{VERSION}-win64"
     if archive.exists():

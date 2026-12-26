@@ -12,9 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from steam_manager.steam_api.endpoints import AppMeta, StoreApi  # noqa: E402
 from steam_manager.steam_api.ratelimit import RetryPolicy  # noqa: E402
 from steam_manager.storage.dao import Repositories  # noqa: E402
 from steam_manager.storage.db import Database  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _offline_app_meta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认离线返回 AppMeta，避免愿望单同步测试触发真实 Steam DLC 元数据请求。"""
+    monkeypatch.setattr(StoreApi, "get_app_meta", lambda self, appid: AppMeta(int(appid)))
 
 
 @pytest.fixture()

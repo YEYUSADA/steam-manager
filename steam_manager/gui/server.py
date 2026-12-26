@@ -14,6 +14,7 @@ import logging
 import mimetypes
 import re
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -113,6 +114,12 @@ class LoginController:
                 "error": None,
             }
         snap = self._orchestrator.snapshot()
+        failed = [it for it in snap["items"] if it.get("status") == "failed"]
+        error = self._error
+        if error is None and snap["done"] and failed:
+            error = "；".join(
+                f"{it.get('label')}: {it.get('message') or '登录失败'}" for it in failed
+            )
         return {
             "active": not snap["done"],
             "done": snap["done"],
@@ -120,7 +127,7 @@ class LoginController:
             "active_label": snap["active_label"],
             "generation": snap["generation"],
             "saved": list(self._saved),
-            "error": self._error,
+            "error": error,
         }
 
     def status(self) -> Dict[str, Any]:
@@ -210,6 +217,18 @@ class LoginController:
                 self._orchestrator.wait(5.0)
             return self.status()
 
+    def reset(self) -> Dict[str, Any]:
+        """清空扫码登录缓存/错误状态，回到干净的初始提示页。"""
+        with self._lock:
+            if self._orchestrator is not None and not self._orchestrator.snapshot()["done"]:
+                self._orchestrator.stop()
+                self._orchestrator.wait(5.0)
+            self._close_resources_locked()
+            self._orchestrator = None
+            self._saved = []
+            self._error = None
+        return self.status()
+
 
 class PasswordLoginController:
     """界面内的账号密码 + 令牌登录状态机（含授权自动发现与绑定）。
@@ -247,6 +266,7 @@ class PasswordLoginController:
     def _set_state(self, message: str) -> None:
         with self._lock:
             self._state = message
+        logger.info("账号密码登录状态：%s", message)
 
     def _provide_code(self, _session: Any) -> Optional[str]:
         """等待用户在界面提交 5 位 Steam Guard 令牌/邮箱验证码。"""
@@ -284,6 +304,20 @@ class PasswordLoginController:
                 self._thread.join(timeout=3.0)
         return self.status()
 
+    def reset(self) -> Dict[str, Any]:
+        """清空上一次登录的错误/结果缓存，回到空的可用登录提示页。"""
+        self.stop()
+        with self._lock:
+            self._active = False
+            self._done = True
+            self._state = ""
+            self._needs_code = False
+            self._error = None
+            self._result = None
+            self._code_value = None
+            self._thread = None
+        return self.status()
+
     def start(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """校验并启动一次密码 + 令牌登录（后台线程执行）。"""
         with self._lock:
@@ -314,6 +348,8 @@ class PasswordLoginController:
                     raise ValueError(str(exc)) from exc
             if guard_code and len(guard_code) > 16:
                 raise ValueError("验证码格式不正确（应为 5 位令牌或邮箱验证码）")
+            if create_api_key:
+                api_key_domain = _validate_api_key_domain(api_key_domain)
 
             self._stop = threading.Event()
             self._code_event = threading.Event()
@@ -597,6 +633,16 @@ def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[st
     if "install_path" in body:
         cfg.set("steam.install_path", str(body.get("install_path") or "").strip(), save=False)
         changed.append("steam.install_path")
+    base_changed = False
+    if "base_currency" in body:
+        base = str(body.get("base_currency") or "").strip().upper()
+        if base not in gui_data.SUPPORTED_BASE_CURRENCIES:
+            raise ValueError(f"不支持的基准货币：{base or '(空)'}；可选：{', '.join(gui_data.SUPPORTED_BASE_CURRENCIES[:10])}…")
+        if base != str(cfg.get("exchange.base_currency", "CNY")).upper():
+            base_changed = True
+        cfg.set("exchange.base_currency", base, save=False)
+        cfg.set("exchange.exchangerate_api_url", f"https://open.er-api.com/v6/latest/{base}", save=False)
+        changed.extend(["exchange.base_currency", "exchange.exchangerate_api_url"])
     try:
         policy_from_config(cfg)
     except ValueError as exc:
@@ -608,6 +654,20 @@ def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[st
         except OSError as exc:
             cfg.reload()
             raise ValueError(f"写入配置文件失败：{exc}") from exc
+    if base_changed:
+        # 切换基准货币后立即按新基准抓取汇率并重算历史报价（失败由汇率服务内部降级告警）
+        try:
+            with _quiet_context(config_path) as ctx:
+                service = ctx.wishlist_service()
+                currencies = {
+                    str(a.wallet_currency).upper()
+                    for a in ctx.repos.accounts.list_all(enabled_only=True)
+                    if a.wallet_currency
+                }
+                service.scanner.rates.refresh_daily(currencies, force=True)
+                service.reprice_quotes()
+        except Exception as exc:  # noqa: BLE001 - 不影响配置已保存
+            logger.warning("切换基准货币后刷新汇率失败（可稍后手动刷新）：%s", exc)
     return {"saved": changed}
 
 
@@ -619,7 +679,30 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
     server: GuiServer
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003 - 基类接口
-        logger.debug("gui-http: " + fmt, *args)
+        """带时间戳的 HTTP 访问日志：API 为 INFO，静态资源为 DEBUG。"""
+        try:
+            message = fmt % args
+        except Exception:  # noqa: BLE001 - 基类格式异常时降级
+            message = " ".join(str(a) for a in args)
+        is_poll = "/status" in self.path or "/api/jobs/j" in self.path
+        if self.path.startswith("/api/") and not is_poll:
+            logger.info("HTTP %s %s", self.command, message)
+        else:
+            logger.debug("HTTP %s %s", self.command, message)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: N802 - 基类接口
+        """客户端主动断开（如浏览器刷新/关闭连接）属正常现象，不打印异常堆栈。"""
+        exc_type, exc_value, _ = sys.exc_info()
+        if isinstance(exc_value, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+            logger.info(
+                "连接已中断（客户端关闭请求，可忽略）：%s %s — %s: %s",
+                getattr(request, "command", "?"),
+                getattr(request, "path", "?"),
+                exc_type.__name__ if exc_type else "ConnectionError",
+                exc_value,
+            )
+            return
+        logger.exception("处理客户端请求时发生异常：%s %s", getattr(request, "command", "?"), getattr(request, "path", "?"))
 
     # ------------------------------------------------------------------ 基础输出
     def _send_bytes(
@@ -742,7 +825,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             appid = int(match.group(1))
             kind = match.group(2)
             try:
-                body, content_type = self.server.images.fetch(appid, kind)
+                body, content_type = self.server.images.fetch(
+                    appid, kind, refresh=(query.get("refresh") or [""])[0] in {"1", "true", "yes"}
+                )
             except ImageNotFound:
                 self._error_json(404, "image not found")
                 return
@@ -771,7 +856,15 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(gui_data.search_store(ctx, q))
             return
         builders = {
-            "/api/home": lambda ctx: gui_data.build_home(ctx, self.server.jobs.active_snapshot()),
+            "/api/home": lambda ctx: gui_data.build_home(
+                ctx,
+                self.server.jobs.active_snapshot(),
+                jobs=self.server.jobs.list(),
+                job_summary=self.server.jobs.summary(),
+                base_symbol=gui_data.CURRENCY_SYMBOLS.get(
+                    str(ctx.config.get("exchange.base_currency", "CNY")).upper(), ""
+                ) or str(ctx.config.get("exchange.base_currency", "CNY")).upper() + " ",
+            ),
             "/api/wishlist": gui_data.build_wishlist,
             "/api/library": gui_data.build_library,
             "/api/accounts": gui_data.build_accounts,
@@ -808,15 +901,22 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         try:
             job = self.server.jobs.submit(kind, title, runner)
         except JobBusyError as exc:
+            logger.warning("提交任务被拒绝：%s（%s）", title, exc)
             self._error_json(409, str(exc))
             return
+        logger.info("任务已入队：%s（%s，ID=%s）", title, kind, job["id"])
         self._send_json(job, 202)
 
     def _handle_post_api(self, path: str, body: Dict[str, Any]) -> None:
+        # 敏感字段（密码/令牌/密钥）绝不写入日志
+        safe_keys = sorted(k for k in body if k not in {"password", "guard_code", "shared_secret", "web_api_key"})
+        if path.startswith("/api/jobs/"):
+            logger.info("操作请求：POST %s %s", path, {k: body[k] for k in safe_keys})
         try:
             if path == "/api/accounts":
                 with _quiet_context(self.server.config_path) as ctx:
                     result = _add_account(ctx, body)
+                logger.info("操作日志：添加账号 [%s]", result["account"]["label"])
                 self._send_json(result, 201)
                 return
             if path.startswith("/api/accounts/") and path.endswith("/enabled"):
@@ -832,6 +932,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/config":
                 result = _update_config(self.server.config_path, body)
+                logger.info("操作日志：保存配置 %s", result["saved"])
                 with _quiet_context(self.server.config_path) as ctx:
                     result["config"] = gui_data.build_config(ctx)
                 self._send_json(result)
@@ -839,11 +940,13 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/store/compare":
                 appid = _require_int(body.get("appid"), "appid")
                 refresh = bool(body.get("refresh"))
+                auto = bool(body.get("auto"))
                 with _quiet_context(self.server.config_path) as ctx:
-                    result = gui_data.build_store_compare(ctx, appid, refresh=refresh)
+                    result = gui_data.build_store_compare(ctx, appid, refresh=refresh, auto=auto)
                 self._send_json(result)
                 return
             if path == "/api/login/password":
+                logger.info("操作日志：开始账号密码登录（别名=%s，自动绑定=%s）", body.get("label") or "-", body.get("auto_bind", True))
                 self._send_json(self.server.password_login.start(body))
                 return
             if path == "/api/login/password/code":
@@ -865,12 +968,18 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     proxy = ctx.config.get("http.proxy") or None
                     timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
                     client = build_cookie_http_client(secrets.cookies or {}, proxy=str(proxy) if proxy else None, timeout=timeout)
+                    create_api_key = bool(body.get("create_api_key"))
+                    api_key_domain = (
+                        _validate_api_key_domain(body.get("api_key_domain"))
+                        if create_api_key
+                        else DEFAULT_API_KEY_DOMAIN
+                    )
                     try:
                         profile = AccountBinder(ctx, SteamPasswordLogin(client)).bind(
                             account.id,
                             auto_bind=True,
-                            create_api_key=bool(body.get("create_api_key")),
-                            api_key_domain=str(body.get("api_key_domain") or DEFAULT_API_KEY_DOMAIN),
+                            create_api_key=create_api_key,
+                            api_key_domain=api_key_domain,
                         )
                     finally:
                         client.close()
@@ -885,6 +994,37 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/login/stop":
                 self._send_json(self.server.login.stop())
+                return
+            if path == "/api/login/reset":
+                qr = self.server.login.reset()
+                pwd = self.server.password_login.reset()
+                logger.info("操作日志：重置登录状态，回到空的可登录提示页")
+                self._send_json({"qr": qr, "password": pwd})
+                return
+            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                job_id = path[len("/api/jobs/"):-len("/cancel")]
+                try:
+                    snap = self.server.jobs.cancel(job_id)
+                except KeyError as exc:
+                    self._error_json(404, str(exc))
+                    return
+                logger.info("操作日志：终止任务 %s（%s）", job_id, snap["title"])
+                self._send_json(snap)
+                return
+            if path.startswith("/api/jobs/") and path.endswith("/confirm"):
+                job_id = path[len("/api/jobs/"):-len("/confirm")]
+                job = self.server.jobs.get(job_id)
+                if job is None:
+                    self._error_json(404, "任务不存在")
+                    return
+                confirm = bool(body.get("confirm"))
+                with self.server.jobs._lock:
+                    real = self.server.jobs._jobs.get(job_id)
+                if real is None or not real.submit_confirmation(confirm):
+                    self._error_json(409, "当前任务不需要用户确认")
+                    return
+                logger.info("操作日志：任务 %s 用户确认结果=%s", job_id, confirm)
+                self._send_json(self.server.jobs.get(job_id))
                 return
             if path == "/api/jobs/wishlist-scan":
                 force = bool(body.get("force_rates"))
@@ -961,6 +1101,16 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             logger.exception("DELETE %s 失败", path)
             self._error_json(500, str(exc) or type(exc).__name__)
+
+
+def _validate_api_key_domain(value: Any) -> str:
+    """校验用户自行填写的 Web API Key 域名（创建 Key 时必填）。"""
+    domain = str(value or "").strip()
+    if not domain:
+        raise ValueError("请填写 Web API Key 域名（例如 steam-manager.local）后再授权自动创建")
+    if not re.match(r"^[A-Za-z0-9.-]{2,128}$", domain) or ".." in domain or domain.startswith("."):
+        raise ValueError("Web API Key 域名格式不正确（仅允许字母、数字、点、连字符，如 steam-manager.local）")
+    return domain
 
 
 def _require_int(value: Any, name: str) -> int:
