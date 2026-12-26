@@ -1,4 +1,4 @@
-/* Steam 管家助手 · Steam Web UI 风格控制台（顶部全局导航 + 左侧快捷栏 + 卡片式内容区） */
+/* steam游戏管家 · Steam Web UI 风格控制台（顶部全局导航 + 左侧快捷栏 + 卡片式内容区） */
 :root {
   --bg: #1b2838;
   --bg-deep: #171a21;
@@ -243,8 +243,64 @@ button { cursor: pointer; }
 }
 .wl-summary .account-chip .muted { color: var(--faint); font-size: 11px; }
 .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
-.toolbar .input[type="search"] { width: 290px; }
 .toolbar label.chip { cursor: pointer; padding: 5px 10px; font-size: 12px; }
+
+/* 统一筛选栏（愿望单 / 游戏库控制台风格） */
+.filter-bar {
+  gap: 10px; margin: 14px 0 16px; padding: 10px 12px;
+  background: linear-gradient(180deg, rgba(27, 40, 56, 0.96), rgba(22, 32, 45, 0.96));
+  border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+.search-field { position: relative; flex: 1 1 280px; min-width: 220px; max-width: 520px; display: flex; align-items: center; }
+.search-field .search-icon { position: absolute; left: 11px; color: #7d94a8; pointer-events: none; }
+.search-field .search-input { width: 100%; height: 36px; padding: 0 32px 0 32px; background: #101923; border-radius: 7px; }
+.search-field .search-input::-webkit-search-cancel-button { display: none; }
+.search-clear {
+  position: absolute; right: 6px; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08); color: #9fb4c7; font-size: 15px; line-height: 1; display: inline-flex; align-items: center; justify-content: center;
+}
+.search-clear:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.filter-group { display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+.filter-group .filter-label { font-size: 11px; color: var(--faint); letter-spacing: 0.3px; white-space: nowrap; }
+.filter-group .select {
+  height: 36px; padding: 0 30px 0 11px; background-color: #101923; border-radius: 7px;
+  appearance: none; -webkit-appearance: none; cursor: pointer; font-size: 12.5px;
+  background-image: linear-gradient(45deg, transparent 50%, #8ba1b4 50%), linear-gradient(135deg, #8ba1b4 50%, transparent 50%);
+  background-position: calc(100% - 14px) 15px, calc(100% - 9px) 15px;
+  background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
+}
+.filter-bar .seg { height: 36px; align-items: center; background: #101923; border-radius: 7px; }
+.filter-bar .seg button { height: 100%; padding: 0 13px; font-size: 12.5px; }
+.toggle-chip {
+  display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 11px;
+  background: #101923; border: 1px solid var(--line-strong); border-radius: 7px;
+  color: #aebccb; font-size: 12.5px; cursor: pointer; user-select: none; white-space: nowrap;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.toggle-chip:hover { border-color: rgba(102, 192, 244, 0.4); color: #e8f3fb; }
+.toggle-chip input { position: absolute; opacity: 0; pointer-events: none; }
+.toggle-chip .switch {
+  width: 28px; height: 16px; border-radius: 999px; background: rgba(255, 255, 255, 0.14);
+  position: relative; flex: 0 0 28px; transition: background 0.14s ease;
+}
+.toggle-chip .switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: #c6d4e0; transition: transform 0.14s ease, background 0.14s ease;
+}
+.toggle-chip.on { color: #d9f0a3; border-color: rgba(164, 208, 7, 0.35); background: rgba(164, 208, 7, 0.06); }
+.toggle-chip.on .switch { background: rgba(164, 208, 7, 0.7); }
+.toggle-chip.on .switch::after { transform: translateX(12px); background: #fff; }
+.result-count {
+  margin-left: auto; padding: 5px 11px; border-radius: 999px; white-space: nowrap;
+  background: rgba(102, 192, 244, 0.09); border: 1px solid rgba(102, 192, 244, 0.16);
+  color: #a9d8f7; font-size: 11.5px; font-weight: 600; letter-spacing: 0.2px;
+}
+@media (max-width: 860px) {
+  .filter-bar { gap: 8px; }
+  .search-field { flex-basis: 100%; max-width: none; }
+  .result-count { margin-left: 0; }
+}
 .wl-list { display: flex; flex-direction: column; gap: 11px; }
 .wl-row {
   display: grid; grid-template-columns: 280px 1fr auto; gap: 18px;
@@ -295,8 +351,7 @@ button { cursor: pointer; }
 .wl-side-btns { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
 
 /* ---------------------------------------------------------------- 游戏库 */
-.lib-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 13px 0 18px; }
-.lib-toolbar .input[type="search"] { width: 290px; }
+.lib-toolbar { margin: 13px 0 18px; }
 .seg { display: inline-flex; background: #111922; border: 1px solid var(--line-strong); border-radius: 5px; overflow: hidden; }
 .seg button { background: transparent; border: none; padding: 7px 13px; color: var(--muted); font-size: 12px; }
 .seg button:hover { color: #dbe7f1; }

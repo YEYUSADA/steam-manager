@@ -22,7 +22,7 @@ from steam_manager.cli.wishlist_cmds import wishlist_app
 app = typer.Typer(
     name="steam-manager",
     help=(
-        "Steam Multi-Account Manager：多地区愿望单比价调度（功能一）"
+        "steam游戏管家（Steam 多账号管理工具）：多地区愿望单比价调度（功能一）"
         " + 多账号游戏库管理与切换启动（功能二）。\n\n"
         "常用流程：account add → wishlist sync [--dry-run] → wishlist report；"
         "library scan → search <关键字> → launch <游戏名或AppID>。"

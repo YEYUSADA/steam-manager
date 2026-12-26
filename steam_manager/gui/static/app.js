@@ -1,4 +1,4 @@
-/* Steam 管家助手 · Steam Web UI 风格本地控制台（无外部依赖） */
+/* steam游戏管家 · Steam Web UI 风格本地控制台（无外部依赖） */
 (function () {
   'use strict';
 
@@ -41,6 +41,8 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
     });
   }
+
+  var SEARCH_ICON = '<svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.6-3.6"></path></svg>';
 
   function accountColor(label) {
     var text = String(label || '');
@@ -583,7 +585,7 @@
 
     var html = '' +
       '<div class="home-hero">' +
-      '<h1>Steam 管家助手</h1>' +
+      '<h1>steam游戏管家</h1>' +
       '<p>多地区愿望单比价与自动调度 · 多账号游戏库（含 Steam 家庭共享）与一键启动 · 内嵌真实 Steam 商店并自动检索各区价格。界面只在本机运行，所有账号与凭据加密保存在本机数据目录。</p>' +
       '<div class="hero-actions">' +
       '<button class="btn primary" id="heroScan">扫描愿望单并比价（预览）</button>' +
@@ -751,17 +753,24 @@
       '<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">' + accountsHtml + '</span></div>' +
       '<div class="muted small">已直接拥有的游戏会自动从所有愿望单移除；对应游戏未实际拥有的 DLC 会保留。价格均按基准货币 ' + esc(data.base || baseCurrency()) + ' 折算，点卡片看详情。</div>' +
       '</div>' +
-      '<div class="toolbar">' +
-      '<input class="input" type="search" id="wlSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '">' +
-      '<select class="select" id="wlSort">' + options + '</select>' +
-      '<label class="chip ' + (f.onlyActions ? 'green' : 'dim') + '" style="cursor:pointer"><input type="checkbox" id="wlOnlyActions"' + (f.onlyActions ? ' checked' : '') + ' style="accent-color:#a4d007"> 只看待操作</label>' +
-      '<span class="muted small" id="wlCount"></span></div>' +
+      '<div class="toolbar filter-bar">' +
+      '<div class="search-field">' + SEARCH_ICON +
+      '<input class="input search-input" type="search" id="wlSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '" autocomplete="off">' +
+      '<button class="search-clear hidden" id="wlClear" type="button" title="清空搜索">×</button></div>' +
+      '<div class="filter-group"><span class="filter-label">排序</span><select class="select" id="wlSort">' + options + '</select></div>' +
+      '<label class="toggle-chip' + (f.onlyActions ? ' on' : '') + '"><input type="checkbox" id="wlOnlyActions"' + (f.onlyActions ? ' checked' : '') + '><span class="switch"></span><span>只看待操作</span></label>' +
+      '<span class="result-count" id="wlCount"></span></div>' +
       '<div id="wlList" class="wl-list"></div>';
-    document.getElementById('wlSearch').addEventListener('input', function (e) { f.q = e.target.value; renderWishlistList(); });
+    var wlSearch = document.getElementById('wlSearch');
+    var wlClear = document.getElementById('wlClear');
+    function syncWlClear() { wlClear.classList.toggle('hidden', !wlSearch.value); }
+    wlSearch.addEventListener('input', function (e) { f.q = e.target.value; syncWlClear(); renderWishlistList(); });
+    wlClear.onclick = function () { wlSearch.value = ''; f.q = ''; syncWlClear(); renderWishlistList(); wlSearch.focus(); };
+    syncWlClear();
     document.getElementById('wlSort').addEventListener('change', function (e) { f.sort = e.target.value; renderWishlistList(); });
     document.getElementById('wlOnlyActions').addEventListener('change', function (e) {
       f.onlyActions = e.target.checked;
-      e.target.closest('label').className = 'chip ' + (f.onlyActions ? 'green' : 'dim');
+      e.target.closest('label').classList.toggle('on', f.onlyActions);
       renderWishlistList();
     });
     document.getElementById('pageSub').textContent = '共 ' + data.stats.total + ' 款 · 待添加 ' + data.stats.adds + ' · 待移除 ' + data.stats.removes + ' · 容差 ' + fmtBase(data.tolerance_cny);
@@ -872,18 +881,25 @@
       '<span class="chip yellow">仅家庭共享 ' + data.stats.family_only_games + '</span>' +
       '<span class="chip dim">更新于 ' + esc(data.generated_at || '') + '</span></div>' +
       '<div class="wl-summary" style="margin-bottom:0">' + (statChips || '<span class="muted small">还没有启用账号</span>') + '</div></div>' +
-      '<div class="lib-toolbar">' +
-      '<input class="input" type="search" id="libSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '">' +
-      '<select class="select" id="libAccount">' + accountOptions + '</select>' +
+      '<div class="toolbar filter-bar lib-toolbar">' +
+      '<div class="search-field">' + SEARCH_ICON +
+      '<input class="input search-input" type="search" id="libSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '" autocomplete="off">' +
+      '<button class="search-clear hidden" id="libClear" type="button" title="清空搜索">×</button></div>' +
+      '<div class="filter-group"><span class="filter-label">账号</span><select class="select" id="libAccount">' + accountOptions + '</select></div>' +
       '<div class="seg" id="libMode">' +
       '<button data-mode="all" class="' + (f.mode === 'all' ? 'active' : '') + '">全部</button>' +
       '<button data-mode="direct" class="' + (f.mode === 'direct' ? 'active' : '') + '">直接拥有</button>' +
       '<button data-mode="family" class="' + (f.mode === 'family' ? 'active' : '') + '">仅家庭共享</button></div>' +
-      '<select class="select" id="libSort"><option value="name"' + (f.sort === 'name' ? ' selected' : '') + '>按名称</option><option value="appid"' + (f.sort === 'appid' ? ' selected' : '') + '>按 AppID</option></select>' +
-      '<span class="muted small" id="libCount"></span></div>' +
+      '<div class="filter-group"><span class="filter-label">排序</span><select class="select" id="libSort"><option value="name"' + (f.sort === 'name' ? ' selected' : '') + '>按名称</option><option value="appid"' + (f.sort === 'appid' ? ' selected' : '') + '>按 AppID</option></select></div>' +
+      '<span class="result-count" id="libCount"></span></div>' +
       '<div class="lib-grid" id="libGrid"></div>';
     document.getElementById('pageSub').textContent = '共 ' + data.stats.total + ' 款 · 直接拥有 ' + data.stats.direct_games + ' · 仅家庭共享 ' + data.stats.family_only_games;
-    document.getElementById('libSearch').addEventListener('input', function (e) { f.q = e.target.value; renderLibraryGrid(); });
+    var libSearch = document.getElementById('libSearch');
+    var libClear = document.getElementById('libClear');
+    function syncLibClear() { libClear.classList.toggle('hidden', !libSearch.value); }
+    libSearch.addEventListener('input', function (e) { f.q = e.target.value; syncLibClear(); renderLibraryGrid(); });
+    libClear.onclick = function () { libSearch.value = ''; f.q = ''; syncLibClear(); renderLibraryGrid(); libSearch.focus(); };
+    syncLibClear();
     document.getElementById('libAccount').addEventListener('change', function (e) { f.account = e.target.value; renderLibraryGrid(); });
     document.getElementById('libSort').addEventListener('change', function (e) { f.sort = e.target.value; renderLibraryGrid(); });
     $$('#libMode button').forEach(function (btn) {

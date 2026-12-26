@@ -173,7 +173,7 @@ def test_static_pages_and_health(server):
     status, raw = http_json(server, "/")
     assert status == 200
     html = raw.decode("utf-8")
-    assert "Steam 管家助手" in html and "多账号管家" not in html
+    assert "steam游戏管家" in html and "多账号管家" not in html
     assert 'data-page="jobs"' in html and 'id="navJobsCount"' in html and 'id="basePill"' in html
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in html
     assert "/static/favicon.svg" in html
@@ -183,16 +183,18 @@ def test_static_pages_and_health(server):
     assert status == 200 and b"/api/jobs/launch" in js and b"/api/store/gateway" in js
     assert b"/api/login/reset" in js and b"/cancel" in js and b"/confirm" in js
     assert b"auto: true" in js and b"base_currency" in js and b"queue-grid" in js
+    assert b"filter-bar" in js and b"search-field" in js and b"toggle-chip" in js and b"result-count" in js
     status, css = http_json(server, "/static/style.css")
     assert status == 200 and b".queue-grid" in css and b".global-header" in css
+    assert b".filter-bar" in css and b".toggle-chip" in css and b".result-count" in css
     status, icon = http_json(server, "/static/favicon.svg")
-    assert status == 200 and b"<svg" in icon
+    assert status == 200 and b"<svg" in icon and b"<circle" in icon
     status, ico = http_json(server, "/static/favicon.ico")
     assert status == 200 and ico[:4] == b"\x00\x00\x01\x00"
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.6.1"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.6.2"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 

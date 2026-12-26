@@ -80,12 +80,26 @@ def test_http_client_non_json_response_is_retried_then_transient_error():
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        return httpx.Response(200, text="<html>rate limited</html>")
+        return httpx.Response(200, text="not json: gateway truncated")
 
     client = make_client(handler)
     with pytest.raises(SteamTransientError):
         client.get_json("https://example.test/x")
     assert calls["n"] == 2  # 首次 + 1 次重试
+
+
+def test_http_client_html_login_page_fails_fast_without_retry():
+    """接口被重定向到登录/验证 HTML 页：重试无意义，立即抛不可重试的解析错误。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, text="<!DOCTYPE html><html><body>login</body></html>")
+
+    client = make_client(handler)
+    with pytest.raises(SteamError, match="网页而非 JSON"):
+        client.get_json("https://example.test/x")
+    assert calls["n"] == 1
 
 
 # ---------------------------------------------------------------- 愿望单
@@ -160,8 +174,8 @@ def test_wishlist_data_unavailable_is_remembered_across_accounts_in_one_run():
     second = api.get_wishlist("76561198000000002")
     assert [e.appid for e in first] == [440]
     assert [e.appid for e in second] == [620]
-    # 只有第一个账号尝试过 wishlistdata（含 1 次重试 = 2 次请求）；第二个账号直接回退
-    assert sum("wishlistdata" in p for p in paths) == 2
+    # HTML 登录页属于接口改版，快速失败不重试：只尝试 1 次 wishlistdata，第二个账号直接回退
+    assert sum("wishlistdata" in p for p in paths) == 1
     assert sum("IWishlistService" in p for p in paths) == 2
 
 

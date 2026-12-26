@@ -143,9 +143,9 @@ class StoreApi:
             except SteamError as exc:
                 if page == 0:
                     self._wishlistdata_unavailable = True
-                    logger.warning(
-                        "wishlistdata 接口异常（%s），回退 IWishlistService；本次运行后续账号直接使用回退接口",
-                        exc,
+                    logger.info(
+                        "旧版 wishlistdata 接口不可用（%s），自动改用 IWishlistService（后续账号直接复用回退接口）",
+                        str(exc).splitlines()[0][:80],
                     )
                     return self._get_wishlist_v1(steam_id64)
                 raise SteamError(f"愿望单第 {page} 页获取失败，放弃本次扫描: {exc}") from exc

@@ -10,6 +10,7 @@ import httpx
 from steam_manager.steam_api.errors import (
     SteamAuthError,
     SteamError,
+    SteamParseError,
     SteamTransientError,
 )
 from steam_manager.steam_api.ratelimit import RetryPolicy, get_default_policy, with_retry
@@ -122,10 +123,20 @@ class HttpJsonClient:
 
     @staticmethod
     def _decode_json(response: httpx.Response) -> Any:
-        """解析 JSON；返回 HTML 错误页/截断内容时视为瞬时错误以触发重试。"""
+        """解析 JSON。
+
+        - 返回登录/验证 HTML 页面：属于接口改版或被重定向，重试不会变好，
+          直接抛不可重试的 :class:`SteamParseError`（避免刷重试告警与等待）；
+        - 其它非法 JSON（如被截断）：视为瞬时错误交给装饰器重试。
+        """
         try:
             return response.json()
         except ValueError as exc:
+            raw = response.text[:400].lstrip().lower()
+            if raw.startswith("<!doctype html") or raw.startswith("<html") or "<html" in raw[:200]:
+                raise SteamParseError(
+                    "接口返回网页而非 JSON（可能被重定向到登录/验证页或接口已改版）"
+                ) from exc
             snippet = response.text[:120].replace("\n", " ")
             raise SteamTransientError(f"响应不是合法 JSON: {snippet!r}") from exc
 
