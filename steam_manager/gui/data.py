@@ -1,0 +1,709 @@
+"""可视化界面的数据层：把数据库现状/商店搜索结果整理为前端直接可用的 JSON 结构。"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
+
+from steam_manager import __version__
+from steam_manager.cli.context import AppContext
+from steam_manager.library.aliases import expand_aliases
+from steam_manager.library.resolver import SOURCE_LABELS
+from steam_manager.steam_api.currencies import minor_unit_exponent
+from steam_manager.steam_api.errors import SteamError
+from steam_manager.storage.db import now_iso
+from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
+
+BASE_STORE = "https://store.steampowered.com"
+
+IMAGE_TYPES = ("header", "capsule", "capsule_big", "library", "library_hero", "logo")
+
+CURRENCY_SYMBOLS: Dict[str, str] = {
+    "CNY": "¥",
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "JPY": "¥",
+    "KRW": "₩",
+    "RUB": "₽",
+    "UAH": "₴",
+    "KZT": "₸",
+    "TRY": "₺",
+    "HKD": "HK$",
+    "TWD": "NT$",
+    "BRL": "R$",
+    "INR": "₹",
+    "IDR": "Rp",
+    "MYR": "RM",
+    "PHP": "₱",
+    "THB": "฿",
+    "VND": "₫",
+    "MXN": "MX$",
+}
+
+RATE_SOURCE_TEXT: Dict[str, str] = {
+    "exchangerate_api": "第三方市场汇率",
+    "steam_store": "Steam 区域定价反推（仅降级）",
+    "stale_cache": "历史缓存",
+    "identity": "基准货币",
+}
+
+
+def image_urls(appid: int) -> Dict[str, str]:
+    """返回某游戏各尺寸图片的本地代理地址（/api/image/<appid>/<type>）。"""
+    return {kind: f"/api/image/{int(appid)}/{kind}" for kind in IMAGE_TYPES}
+
+
+def format_local_price(currency: Optional[str], price_minor: Optional[int]) -> str:
+    """把最小货币单位金额格式化为本地货币展示文本（如 〒1299、$19.99）。"""
+    if not currency or price_minor is None:
+        return "-"
+    code = str(currency).upper()
+    exponent = minor_unit_exponent(code)
+    major = price_minor / float(10 ** exponent)
+    number = f"{major:.{exponent}f}"
+    symbol = CURRENCY_SYMBOLS.get(code)
+    if symbol:
+        return f"{symbol}{number}"
+    return f"{code} {number}"
+
+
+def _account_meta(account: Any) -> Dict[str, Any]:
+    """账号的公开字段（不含任何凭据）。"""
+    return {
+        "id": account.id,
+        "label": account.label,
+        "steam_id64": account.steam_id64,
+        "account_name": account.account_name,
+        "country": account.country_code,
+        "currency": (account.wallet_currency or "").upper() or None,
+        "guard_enabled": bool(account.guard_enabled),
+        "enabled": bool(account.enabled),
+    }
+
+
+# ---------------------------------------------------------------------- 愿望单
+def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
+    """愿望单汇总：每款游戏的各区报价、最低价、目标账号、当前在单账号与计划增删。"""
+    service = ctx.wishlist_service()
+    reports = service.build_report()
+    accounts = ctx.repos.accounts.list_all(enabled_only=True)
+    labels = {a.id: a.label for a in accounts}
+    accounts_meta = {a.id: _account_meta(a) for a in accounts}
+    zh_names = ctx.repos.app_names.all_names()
+    wishlist_names: Dict[int, str] = {}
+    for item in ctx.repos.wishlist.list_wishlist():
+        if item.name and item.appid not in wishlist_names:
+            wishlist_names[item.appid] = item.name
+    members = ctx.repos.wishlist.wishlist_accounts_by_appid()
+
+    games: List[Dict[str, Any]] = []
+    add_count = 0
+    remove_count = 0
+    for report in reports:
+        appid = report.appid
+        decision = report.decision
+        name = zh_names.get(appid) or report.game_name or wishlist_names.get(appid) or f"App {appid}"
+        name_en = report.game_name or wishlist_names.get(appid) or ""
+        if name_en == name:
+            name_en = ""
+        in_wl_ids = [i for i in members.get(appid, []) if i in labels]
+        target_ids = set(decision.target_account_ids)
+        min_price = decision.min_price_cny
+
+        offers: List[Dict[str, Any]] = []
+        for offer in sorted(report.offers, key=lambda o: (o.account_label.lower(), o.account_id)):
+            meta = accounts_meta.get(offer.account_id, {})
+            usable = offer.usable
+            is_lowest = bool(
+                usable and min_price is not None and offer.price_cny is not None
+                and abs(offer.price_cny - min_price) < 0.005
+            )
+            offers.append(
+                {
+                    "account_id": offer.account_id,
+                    "account_label": offer.account_label,
+                    "country": meta.get("country"),
+                    "wallet_currency": meta.get("currency"),
+                    "currency": offer.currency,
+                    "price_minor": offer.price_minor,
+                    "local_price": (
+                        format_local_price(offer.currency, offer.price_minor)
+                        if offer.available and offer.price_minor is not None
+                        else None
+                    ),
+                    "price_cny": round(offer.price_cny, 2) if offer.price_cny is not None else None,
+                    "available": bool(offer.available),
+                    "price_missing": bool(offer.available and offer.price_cny is None),
+                    "note": offer.note,
+                    "is_lowest": is_lowest,
+                    "is_target": offer.account_id in target_ids,
+                    "in_wishlist": offer.account_id in in_wl_ids,
+                }
+            )
+
+        actions = [
+            {
+                "account_id": action.account_id,
+                "account_label": action.account_label,
+                "action": action.action,
+                "price_cny": round(action.price_cny, 2) if action.price_cny is not None else None,
+                "reason": action.reason,
+            }
+            for action in decision.actions
+        ]
+        add_count += sum(1 for a in actions if a["action"] == ACTION_ADD)
+        remove_count += sum(1 for a in actions if a["action"] == ACTION_REMOVE)
+        games.append(
+            {
+                "appid": appid,
+                "name": name,
+                "name_en": name_en,
+                "images": image_urls(appid),
+                "min_price_cny": round(min_price, 2) if min_price is not None else None,
+                "target_accounts": [labels[i] for i in sorted(target_ids) if i in labels],
+                "in_wishlist_accounts": [labels[i] for i in in_wl_ids],
+                "offers": offers,
+                "actions": actions,
+                "notes": list(decision.notes),
+                "has_actions": bool(actions),
+            }
+        )
+
+    last_scanned = ""
+    for item in ctx.repos.wishlist.list_wishlist():
+        last_scanned = max(last_scanned, item.scanned_at or "")
+    for quote in ctx.repos.wishlist.list_quotes():
+        last_scanned = max(last_scanned, quote.quoted_at or "")
+
+    audit = [
+        {
+            "id": e.id,
+            "created_at": e.created_at,
+            "account_label": e.account_label,
+            "appid": e.appid,
+            "action": e.action,
+            "result": e.result,
+            "detail": e.detail,
+        }
+        for e in ctx.repos.audit.recent(30)
+    ]
+
+    return {
+        "generated_at": now_iso(),
+        "tolerance_cny": service.tolerance_cny,
+        "accounts": [accounts_meta[a.id] for a in accounts],
+        "games": games,
+        "stats": {
+            "total": len(games),
+            "adds": add_count,
+            "removes": remove_count,
+            "accounts": len(accounts),
+            "in_wishlist_total": sum(len(g["in_wishlist_accounts"]) for g in games),
+            "targets_total": sum(len(g["target_accounts"]) for g in games),
+        },
+        "last_scanned": last_scanned,
+        "audit": audit,
+    }
+
+
+# ---------------------------------------------------------------------- 游戏库
+def build_library(ctx: AppContext) -> Dict[str, Any]:
+    """游戏库汇总：按游戏聚合直接拥有账号、家庭库可见账号与实际来源账号。"""
+    accounts = ctx.repos.accounts.list_all(enabled_only=True)
+    labels = {a.id: a.label for a in accounts}
+    zh_names = ctx.repos.app_names.all_names()
+
+    groups: Dict[int, Dict[str, Any]] = {}
+    for game in ctx.repos.library.list_games():
+        if game.account_id not in labels:
+            continue
+        entry = groups.setdefault(game.appid, {"name_en": "", "direct": {}, "family": {}})
+        if game.name and (not entry["name_en"] or len(game.name) > len(entry["name_en"])):
+            entry["name_en"] = game.name
+        if not game.is_family_shared:
+            entry["direct"][game.account_id] = {
+                "account_id": game.account_id,
+                "label": labels[game.account_id],
+                "source": game.source,
+                "source_text": SOURCE_LABELS.get(game.source, game.source),
+            }
+        else:
+            owner_label = labels.get(game.source_account_id) if game.source_account_id else None
+            owner_text = owner_label or ("其他家庭成员" if game.source == "family_api" else None)
+            entry["family"][game.account_id] = {
+                "account_id": game.account_id,
+                "label": labels[game.account_id],
+                "source": game.source,
+                "source_text": SOURCE_LABELS.get(game.source, game.source),
+                "owner_account_id": game.source_account_id,
+                "owner_label": owner_label,
+                "owner_text": owner_text,
+            }
+
+    games: List[Dict[str, Any]] = []
+    for appid, entry in groups.items():
+        name = zh_names.get(appid) or entry["name_en"] or f"App {appid}"
+        direct_accounts = sorted(entry["direct"].values(), key=lambda x: x["label"].lower())
+        family_accounts = sorted(entry["family"].values(), key=lambda x: x["label"].lower())
+        owner_labels: List[str] = []
+        for direct in direct_accounts:
+            if direct["label"] not in owner_labels:
+                owner_labels.append(direct["label"])
+        external_owners: List[str] = []
+        for fam in family_accounts:
+            if fam["owner_label"] and fam["owner_label"] not in owner_labels:
+                owner_labels.append(fam["owner_label"])
+            if fam["owner_text"] and not fam["owner_label"] and fam["owner_text"] not in external_owners:
+                external_owners.append(fam["owner_text"])
+        game_entry: Dict[str, Any] = {
+            "appid": appid,
+            "name": name,
+            "name_en": entry["name_en"],
+            "images": image_urls(appid),
+            "direct_accounts": direct_accounts,
+            "family_accounts": family_accounts,
+            "owner_labels": owner_labels,
+            "external_owners": external_owners,
+            "has_direct": bool(direct_accounts),
+            "is_family_only": bool(family_accounts) and not direct_accounts,
+            "viewer_labels": sorted(
+                {d["label"] for d in direct_accounts} | {f["label"] for f in family_accounts},
+                key=str.lower,
+            ),
+        }
+        game_entry["launch_candidates"] = _launch_candidates(game_entry, appid)
+        games.append(game_entry)
+
+    games.sort(key=lambda g: g["name"].lower())
+    per_account: List[Dict[str, Any]] = []
+    for account in accounts:
+        direct_count, family_count = ctx.repos.library.count_by_account(account.id)
+        meta = _account_meta(account)
+        meta.update({"direct_count": direct_count, "family_count": family_count})
+        per_account.append(meta)
+
+    return {
+        "generated_at": now_iso(),
+        "games": games,
+        "stats": {
+            "total": len(games),
+            "direct_games": sum(1 for g in games if g["has_direct"]),
+            "family_only_games": sum(1 for g in games if g["is_family_only"]),
+            "accounts": len(accounts),
+        },
+        "accounts": per_account,
+    }
+
+
+def _launch_candidates(game: Dict[str, Any], appid: int) -> List[Dict[str, Any]]:
+    """按归属优先级（直接拥有 > 家庭库可见）给出可启动账号列表。
+
+    与 ``library/resolver.py`` 的 ``resolve`` 规则一致：有直接拥有者时只允许直接拥有者；
+    否则允许家庭库可见账号，并标注实际拥有者与“家庭库共享”提示。
+    """
+    candidates: List[Dict[str, Any]] = []
+    if game["direct_accounts"]:
+        for direct in game["direct_accounts"]:
+            candidates.append(
+                {
+                    "account_id": direct["account_id"],
+                    "label": direct["label"],
+                    "is_family": False,
+                    "origin": f"直接拥有（{direct['source_text']}）",
+                    "owner_label": direct["label"],
+                }
+            )
+    else:
+        for fam in game["family_accounts"]:
+            owner = fam["owner_text"] or "其他家庭成员"
+            candidates.append(
+                {
+                    "account_id": fam["account_id"],
+                    "label": fam["label"],
+                    "is_family": True,
+                    "origin": f"家庭库共享（来源：{owner}）",
+                    "owner_label": fam["owner_label"],
+                }
+            )
+    return candidates
+
+
+# ---------------------------------------------------------------------- 账号
+def build_accounts(ctx: AppContext) -> Dict[str, Any]:
+    """账号列表及凭据/缓存概况（绝不返回凭据明文）。"""
+    rows: List[Dict[str, Any]] = []
+    for account in ctx.repos.accounts.list_all():
+        meta = _account_meta(account)
+        meta["created_at"] = account.created_at
+        try:
+            secrets = ctx.secrets.get(account.id)
+            meta.update(
+                {
+                    "has_cookie": secrets.has_store_session(),
+                    "has_shared_secret": bool(secrets.shared_secret),
+                    "has_api_key": bool(secrets.web_api_key),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - VaultError 等解密问题只影响展示
+            meta.update(
+                {
+                    "has_cookie": False,
+                    "has_shared_secret": False,
+                    "has_api_key": False,
+                    "secret_error": str(exc),
+                }
+            )
+        direct_count, family_count = ctx.repos.library.count_by_account(account.id)
+        meta.update(
+            {
+                "wishlist_count": len(ctx.repos.wishlist.list_wishlist(account.id)),
+                "direct_count": direct_count,
+                "family_count": family_count,
+            }
+        )
+        rows.append(meta)
+    return {"generated_at": now_iso(), "accounts": rows}
+
+
+# ---------------------------------------------------------------------- 汇率
+def build_rates(ctx: AppContext) -> Dict[str, Any]:
+    """当前生效的汇率（与 ``rates show`` 一致：只读不联网）。"""
+    base = str(ctx.config.get("exchange.base_currency", "CNY")).upper()
+    today = date.today().isoformat()
+    accounts = ctx.repos.accounts.list_all(enabled_only=True)
+    currencies = sorted(
+        {str(a.wallet_currency).upper() for a in accounts if a.wallet_currency} | {base}
+    )
+    today_rows = {row.quote: row for row in ctx.repos.rates.rates_for_date(base, today)}
+    rows: List[Dict[str, Any]] = []
+    for currency in currencies:
+        if currency == base:
+            rows.append(
+                {
+                    "currency": currency,
+                    "rate": 1.0,
+                    "source": "identity",
+                    "source_text": RATE_SOURCE_TEXT["identity"],
+                    "rate_date": today,
+                    "stale": False,
+                    "is_base": True,
+                }
+            )
+            continue
+        row = today_rows.get(currency)
+        if row is not None:
+            rows.append(
+                {
+                    "currency": currency,
+                    "rate": row.rate,
+                    "source": row.source,
+                    "source_text": RATE_SOURCE_TEXT.get(row.source, row.source),
+                    "rate_date": row.rate_date,
+                    "stale": False,
+                    "is_base": False,
+                }
+            )
+            continue
+        stale_row = ctx.repos.rates.latest_for_quote(base, currency)
+        if stale_row is not None:
+            rows.append(
+                {
+                    "currency": currency,
+                    "rate": stale_row.rate,
+                    "source": "stale_cache",
+                    "source_text": RATE_SOURCE_TEXT["stale_cache"],
+                    "rate_date": stale_row.rate_date,
+                    "stale": True,
+                    "is_base": False,
+                }
+            )
+    return {"generated_at": now_iso(), "base": base, "today": today, "rows": rows, "has_any": bool(rows)}
+
+
+# ---------------------------------------------------------------------- 配置 / 首页
+def build_config(ctx: AppContext) -> Dict[str, Any]:
+    """给设置页与页脚用的配置摘要（代理已脱敏为空/原值均可，无敏感字段）。"""
+    return {
+        "version": __version__,
+        "config_path": str(ctx.config.path),
+        "data_dir": str(ctx.config.data_dir),
+        "steam": {
+            "install_path": str(ctx.config.get("steam.install_path", "") or ""),
+            "login_timeout_seconds": float(ctx.config.get("steam.login_timeout_seconds", 60)),
+            "shutdown_timeout_seconds": float(ctx.config.get("steam.shutdown_timeout_seconds", 30)),
+        },
+        "http": {
+            "proxy": str(ctx.config.get("http.proxy", "") or ""),
+            "min_delay_seconds": float(ctx.config.get("http.min_delay_seconds", 1.0)),
+            "max_delay_seconds": float(ctx.config.get("http.max_delay_seconds", 2.0)),
+            "max_retries": int(ctx.config.get("http.max_retries", 3)),
+        },
+        "wishlist": {
+            "price_tolerance_cny": float(ctx.config.get("wishlist.price_tolerance_cny", 1.00)),
+            "probe_missing_accounts": bool(ctx.config.get("wishlist.probe_missing_accounts", True)),
+        },
+        "steam_api": {"language": str(ctx.config.get("steam_api.language", "schinese"))},
+    }
+
+
+def build_home(ctx: AppContext, active_job: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """首页概览：账号/愿望单/游戏库/汇率关键数字 + 最近审计 + 最近任务。"""
+    accounts_payload = build_accounts(ctx)
+    wishlist_payload = build_wishlist(ctx)
+    library_payload = build_library(ctx)
+    rates_payload = build_rates(ctx)
+    accounts = accounts_payload["accounts"]
+    enabled_accounts = [a for a in accounts if a["enabled"]]
+    return {
+        "generated_at": now_iso(),
+        "version": __version__,
+        "accounts": {
+            "total": len(accounts),
+            "enabled": len(enabled_accounts),
+            "with_cookie": sum(1 for a in enabled_accounts if a["has_cookie"]),
+        },
+        "wishlist": {
+            "total": wishlist_payload["stats"]["total"],
+            "adds": wishlist_payload["stats"]["adds"],
+            "removes": wishlist_payload["stats"]["removes"],
+            "last_scanned": wishlist_payload["last_scanned"],
+        },
+        "library": library_payload["stats"],
+        "rates": {
+            "base": rates_payload["base"],
+            "today": rates_payload["today"],
+            "today_ready": all((not r["stale"]) for r in rates_payload["rows"]) if rates_payload["rows"] else False,
+            "rows": rates_payload["rows"],
+        },
+        "audit": wishlist_payload["audit"][:12],
+        "active_job": active_job,
+    }
+
+
+# ---------------------------------------------------------------------- 商店搜索
+def search_store(ctx: AppContext, query: str, limit: int = 24) -> Dict[str, Any]:
+    """在 Steam 商店搜索游戏（支持中文名/英文名/常见中文俗称/AppID），返回可加入愿望单的候选。"""
+    q = (query or "").strip()
+    if not q:
+        return {"query": q, "items": [], "messages": []}
+    messages: List[str] = []
+    items: Dict[int, Dict[str, Any]] = {}
+
+    if q.isdigit():
+        items[int(q)] = {"appid": int(q), "name": "", "price_text": None}
+    else:
+        terms = [q]
+        for alias in expand_aliases(q):
+            if alias.lower() not in {t.lower() for t in terms}:
+                terms.append(alias)
+        for term in terms[:4]:
+            try:
+                data = ctx.public_http.get_json(
+                    f"{BASE_STORE}/api/storesearch/",
+                    params={"term": term, "l": "schinese", "cc": "CN"},
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个关键词失败不影响其余
+                messages.append(f"搜索 “{term}” 失败：{exc}")
+                continue
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(raw_items, list):
+                continue
+            for raw in raw_items:
+                if not isinstance(raw, dict):
+                    continue
+                appid = raw.get("id")
+                try:
+                    appid = int(appid)
+                except (TypeError, ValueError):
+                    continue
+                if appid in items:
+                    continue
+                price_text = None
+                price = raw.get("price")
+                if isinstance(price, dict) and price.get("final") is not None:
+                    try:
+                        final_minor = int(price["final"])
+                        currency = str(price.get("currency") or "CNY").upper()
+                        price_text = format_local_price(currency, final_minor)
+                    except (TypeError, ValueError):
+                        price_text = None
+                items[appid] = {"appid": appid, "name": raw.get("name") or "", "price_text": price_text}
+                if len(items) >= limit * 2:
+                    break
+            if len(items) >= limit:
+                break
+
+    if not items:
+        return {"query": q, "items": [], "messages": messages}
+
+    appids = list(items)[:limit]
+    zh_names: Dict[int, str] = {}
+    try:
+        zh_names = ctx.store_api.get_localized_names(appids)
+    except Exception as exc:  # noqa: BLE001 - 名称本地化失败时回退搜索结果里的名称
+        messages.append(f"获取中文本地化名称失败：{exc}")
+    if zh_names:
+        try:
+            ctx.repos.app_names.upsert_many(zh_names)
+        except Exception:  # noqa: BLE001
+            pass
+
+    results: List[Dict[str, Any]] = []
+    for appid in appids:
+        raw = items[appid]
+        name = zh_names.get(appid) or raw["name"] or f"App {appid}"
+        name_en = raw["name"] or ""
+        if name_en == name:
+            name_en = ""
+        results.append(
+            {
+                "appid": appid,
+                "name": name,
+                "name_en": name_en,
+                "price_text": raw.get("price_text"),
+                "images": image_urls(appid),
+                "store_url": f"{BASE_STORE}/app/{appid}/",
+            }
+        )
+    return {"query": q, "items": results, "messages": messages}
+
+
+def build_store_compare(ctx: AppContext, appid: int, *, refresh: bool = False) -> Dict[str, Any]:
+    """商店页比价侧栏：某游戏在各账号钱包地区的价格 / 最低价 / 目标账号 / 愿望单状态。
+
+    Args:
+        ctx: 应用上下文
+        appid: 游戏 AppID
+        refresh: True 时实时抓取各账号地区报价并更新本地缓存（较慢），False 只读本地已有报价
+    """
+    appid = int(appid)
+    accounts = ctx.repos.accounts.list_all(enabled_only=True)
+    labels = {a.id: a.label for a in accounts}
+    accounts_meta = {a.id: _account_meta(a) for a in accounts}
+    service = ctx.wishlist_service()
+    errors: List[str] = []
+
+    if refresh:
+        currencies = {str(a.wallet_currency).upper() for a in accounts if a.wallet_currency}
+        if currencies:
+            service.scanner.rates.refresh_daily(currencies)
+        ts = now_iso()
+        quotes = []
+        for account in accounts:
+            country = account.country_code
+            if not country:
+                continue
+            try:
+                prices = ctx.store_api.get_prices_bulk(
+                    [appid], country, default_currency=account.wallet_currency
+                )
+            except SteamError as exc:
+                errors.append(f"[{account.label}] 查询价格失败：{exc}")
+                continue
+            quotes.append(
+                service.scanner._build_quote(
+                    account, appid, prices.get(appid), source="store_compare", ts=ts
+                )
+            )
+        if quotes:
+            ctx.repos.wishlist.upsert_quotes(quotes)
+        try:
+            names = ctx.store_api.get_localized_names([appid])
+        except SteamError as exc:
+            names = {}
+            errors.append(f"获取游戏名称失败：{exc}")
+        if names:
+            ctx.repos.app_names.upsert_many(names)
+
+    zh_names = ctx.repos.app_names.all_names()
+    name = zh_names.get(appid) or ""
+    if not name:
+        for item in ctx.repos.wishlist.list_wishlist():
+            if item.appid == appid and item.name:
+                name = item.name
+                break
+
+    quotes_all = [
+        q for q in ctx.repos.wishlist.quotes_by_appid().get(appid, []) if q.account_id in labels
+    ]
+    members = [
+        i for i in ctx.repos.wishlist.wishlist_accounts_by_appid().get(appid, []) if i in labels
+    ]
+    offers_raw = [service._offer(labels[q.account_id], q) for q in quotes_all]
+    decision = (
+        plan_app_decision(
+            appid=appid,
+            game_name=name or None,
+            offers=offers_raw,
+            current_wishlist_account_ids=members,
+            tolerance_cny=service.tolerance_cny,
+        )
+        if offers_raw
+        else None
+    )
+    min_price = decision.min_price_cny if decision else None
+    target_ids = set(decision.target_account_ids) if decision else set()
+
+    offers: List[Dict[str, Any]] = []
+    for offer in sorted(offers_raw, key=lambda o: (o.account_label.lower(), o.account_id)):
+        meta = accounts_meta.get(offer.account_id, {})
+        usable = offer.usable
+        offers.append(
+            {
+                "account_id": offer.account_id,
+                "account_label": offer.account_label,
+                "country": meta.get("country"),
+                "wallet_currency": meta.get("currency"),
+                "currency": offer.currency,
+                "price_minor": offer.price_minor,
+                "local_price": (
+                    format_local_price(offer.currency, offer.price_minor)
+                    if offer.available and offer.price_minor is not None
+                    else None
+                ),
+                "price_cny": round(offer.price_cny, 2) if offer.price_cny is not None else None,
+                "available": bool(offer.available),
+                "price_missing": bool(offer.available and offer.price_cny is None),
+                "is_lowest": bool(
+                    usable
+                    and min_price is not None
+                    and offer.price_cny is not None
+                    and abs(offer.price_cny - min_price) < 0.005
+                ),
+                "is_target": offer.account_id in target_ids,
+                "in_wishlist": offer.account_id in members,
+                "note": offer.note,
+            }
+        )
+
+    quoted_ids = {o.account_id for o in offers_raw}
+    missing_accounts = [accounts_meta[a.id] for a in accounts if a.id not in quoted_ids]
+    quoted_at = max((q.quoted_at for q in quotes_all), default="")
+    return {
+        "appid": appid,
+        "name": name or f"App {appid}",
+        "images": image_urls(appid),
+        "store_url": f"{BASE_STORE}/app/{appid}/",
+        "tolerance_cny": service.tolerance_cny,
+        "has_quotes": bool(offers),
+        "offers": offers,
+        "missing_accounts": missing_accounts,
+        "min_price_cny": round(min_price, 2) if min_price is not None else None,
+        "target_accounts": [labels[i] for i in sorted(target_ids) if i in labels],
+        "in_wishlist_accounts": [labels[i] for i in members],
+        "in_any_wishlist": bool(members),
+        "actions": [
+            {"account_label": a.account_label, "action": a.action, "reason": a.reason}
+            for a in (decision.actions if decision else [])
+        ],
+        "notes": list(decision.notes) if decision else [],
+        "quoted_at": quoted_at,
+        "refreshed": bool(refresh),
+        "errors": errors,
+    }
+
+
+def audit_actions_summary(actions: List[Tuple[str, str, str]]) -> str:
+    """调试/测试辅助：把 (action, account, appid) 列表压成一句话。"""
+    return "; ".join(f"{a}:{acc}:{app}" for a, acc, app in actions)

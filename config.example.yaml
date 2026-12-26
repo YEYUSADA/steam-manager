@@ -1,0 +1,74 @@
+# Steam Multi-Account Manager 示例配置（复制为 ~/.steam-manager/config.yaml 或放在项目根目录后删除本行）
+# 所有字段均可省略，省略时使用内置默认值；不要把真实密码/密钥提交到版本库。
+
+steam:
+  # 留空则自动读取注册表 HKCU\Software\Valve\Steam\SteamPath
+  install_path: ""
+  exe_name: "steam.exe"
+  # 切换账号时等待登录完成的超时（秒）
+  login_timeout_seconds: 60
+  # -shutdown 后等待进程退出的超时（秒），超时后 taskkill /F
+  shutdown_timeout_seconds: 30
+  poll_interval_seconds: 1.0
+
+http:
+  # 每次 Steam Web 请求前的随机限速区间（秒）
+  min_delay_seconds: 1.0
+  max_delay_seconds: 2.0
+  # 指数退避最大重试次数（不含首次）
+  max_retries: 3
+  backoff_base_seconds: 1.5
+  timeout_seconds: 20.0
+  # 显式 HTTP(S) 代理，例如 "http://127.0.0.1:7890"；留空 = 读取 HTTP_PROXY/HTTPS_PROXY 环境变量，否则直连。
+  # 注意：httpx 不会读取 Windows 系统代理（WinINET）；只开“系统代理”时请在此填写，或启用代理软件的 TUN 模式。
+  proxy: ""
+
+wishlist:
+  # 目标账号集合：price - min_price <= price_tolerance_cny（人民币元，含等号）
+  price_tolerance_cny: 1.00
+  # 是否为"愿望单里没有该游戏"的账号补充探测报价（用于发现更便宜的地区并触发 add）
+  probe_missing_accounts: true
+  # IStoreBrowseService 批量报价的单批数量（上限约 50）
+  price_batch_size: 40
+  max_wishlist_pages: 20
+
+exchange:
+  base_currency: "CNY"
+  # 汇率每天首次需要时自动联网获取一次；同一天内复用当日缓存。
+  # 想立即刷新：运行 `steam-manager rates refresh`（菜单“更新汇率”），会强制抓取并重算已有报价；
+  # `steam-manager rates show` 可离线查看当前生效汇率。
+  # 依次尝试：exchangerate_api（第三方真实市场汇率） -> steam_store（参考游戏价格比例，仅降级）
+  # 注意：Steam 没有公开汇率接口；steam_store 反推的是 Valve 区域定价比例（不等于市场汇率），
+  # 仅在第三方接口失败时兜底并会告警。
+  providers: ["exchangerate_api", "steam_store"]
+  # 用于反推 Steam 内部汇率的付费参考游戏（Portal 2 = 620）
+  reference_appid: 620
+  exchangerate_api_url: "https://open.er-api.com/v6/latest/CNY"
+
+family:
+  # 家庭库主来源是 Steam 家庭组接口（阶段 C）：只要账号扫码登录过商店（获取了商店会话），
+  # library scan 会自动获取所在家庭组的真实共享游戏列表，并自动发现同组账号，通常无需配置本节。
+  # 阶段 A（下面的 groups/manual_shared）仅作为补充：某个组员未登录/会话过期时仍可推算。
+  # 示例：
+  # groups:
+  #   main: ["alt1", "alt2"]
+  #   alt1: ["main", "alt2"]
+  #   alt2: ["main", "alt1"]
+  groups: {}
+  # 阶段 A：手动指定某账号可见的家庭库 AppID（优先级高于 groups 推算，适合无法推算的账号）
+  # 示例：
+  # manual_shared:
+  #   alt1: [620, 440]
+  manual_shared: {}
+  # 不允许通过家庭库共享给其他账号的 AppID（排除列表，阶段 C 与推算都会排除）
+  excluded_appids: []
+  # 阶段 B（仅兼容旧版 Steam 客户端）：新版 localconfig.vdf 不再保存共享游戏列表。
+  # 可选的本地缓存文件路径列表（VDF/JSON）。留空时自动扫描 Steam/userdata/<id>/config/localconfig.vdf
+  local_cache_candidates: []
+  # 阶段 B：在 VDF 中识别家庭库列表时匹配的键名（不区分大小写）
+  local_cache_keys: ["FamilySharedApps", "SharedLibraryApps", "FamilySharedAppIDs", "SharedApps"]
+
+steam_api:
+  # 全局 Steam Web API Key（https://steamcommunity.com/dev/apikey），也可在 account add 时按账号单独配置
+  web_api_key: ""
+  language: "schinese"

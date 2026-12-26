@@ -1,0 +1,66 @@
+"""pytest 公共夹具：确保包可导入，提供内存数据库与快速重试策略。"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Iterator
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from steam_manager.steam_api.ratelimit import RetryPolicy  # noqa: E402
+from steam_manager.storage.dao import Repositories  # noqa: E402
+from steam_manager.storage.db import Database  # noqa: E402
+
+
+@pytest.fixture()
+def fast_policy() -> RetryPolicy:
+    """测试用重试策略：零延迟、极小退避，避免单测变慢。"""
+    return RetryPolicy(min_delay=0.0, max_delay=0.0, max_retries=2, backoff_base=0.001, max_backoff=0.01, jitter=0.0)
+
+
+@pytest.fixture()
+def db() -> Iterator[Database]:
+    """内存 SQLite 数据库。"""
+    database = Database(":memory:")
+    yield database
+    database.close()
+
+
+@pytest.fixture()
+def repos(db: Database) -> Repositories:
+    """基于内存数据库的 DAO 聚合。"""
+    return Repositories(db)
+
+
+@pytest.fixture()
+def sample_loginusers() -> str:
+    """两个账号的 loginusers.vdf 样例（账号 2 为最近登录）。"""
+    return '''"users"
+{
+\t"76561198000000001"
+\t{
+\t\t"AccountName"\t\t"main_login"
+\t\t"PersonaName"\t\t"Main"
+\t\t"RememberPassword"\t\t"1"
+\t\t"MostRecent"\t\t"0"
+\t\t"Timestamp"\t\t"1700000000"
+\t\t"WantsOfflineMode"\t\t"0"
+\t\t"SkipOfflineModeWarning"\t\t"0"
+\t}
+\t"76561198000000002"
+\t{
+\t\t"AccountName"\t\t"alt_login"
+\t\t"PersonaName"\t\t"Alt"
+\t\t"RememberPassword"\t\t"1"
+\t\t"MostRecent"\t\t"1"
+\t\t"Timestamp"\t\t"1700000100"
+\t\t"WantsOfflineMode"\t\t"0"
+\t\t"SkipOfflineModeWarning"\t\t"0"
+\t}
+}
+'''

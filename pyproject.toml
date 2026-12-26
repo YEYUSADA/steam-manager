@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steam-manager"
+version = "0.4.0"
+description = "Steam Multi-Account Manager：多地区愿望单比价调度 + 多账号游戏库切换启动"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "typer>=0.9.0,<0.16",
+    "rich>=13.0.0,<15",
+    "httpx>=0.26.0,<0.29",
+    "PyYAML>=6.0.1,<7",
+    "cryptography>=41.0.0",
+    "psutil>=5.9.0",
+    "segno>=1.6.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+steam-manager = "steam_manager.cli.main:app"
+
+[tool.setuptools.packages.find]
+include = ["steam_manager*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

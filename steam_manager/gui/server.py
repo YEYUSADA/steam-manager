@@ -1,0 +1,685 @@
+"""可视化界面的本地 HTTP 服务（仅监听 127.0.0.1，浏览器访问）。
+
+- 静态页面：``steam_manager/gui/static/``（Steam 风格前端，纯 HTML/CSS/JS，无外部依赖）；
+- JSON API：``/api/*``（数据汇总、账号、配置、商店搜索、后台任务、扫码登录、图片代理）；
+- 图片代理：``/api/image/<appid>/<type>``，通过配置的代理下载 Steam CDN 图片并缓存到
+  数据目录 ``cache/images/``（这样即使浏览器没有走代理也能显示游戏图片）。
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import mimetypes
+import re
+import sqlite3
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+import httpx
+from rich.console import Console
+
+from steam_manager import __version__
+from steam_manager.auth.steam_guard import validate_shared_secret
+from steam_manager.auth.vault import VaultError
+from steam_manager.auth.web_login import SteamWebLogin
+from steam_manager.cli.account_cmds import _parse_country, _parse_currency, validate_steam_id64
+from steam_manager.cli.context import AppContext
+from steam_manager.cli.login_web import LoginTarget, QrLoginOrchestrator, build_login_http_client
+from steam_manager.config import Config
+from steam_manager.gui import data as gui_data
+from steam_manager.gui.images import ImageCache, ImageNotFound
+from steam_manager.gui.jobs import (
+    JobBusyError,
+    JobManager,
+    job_launch,
+    job_library_scan,
+    job_rates_refresh,
+    job_wishlist_add,
+    job_wishlist_remove,
+    job_wishlist_sync,
+)
+from steam_manager.gui.store_gateway import StoreGateway
+from steam_manager.gui.store_proxy import StoreProxy
+from steam_manager.steam_api.ratelimit import policy_from_config
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_IMAGE_RE = re.compile(r"^/api/image/(\d+)/([a-z_]+)$")
+
+
+class LoginController:
+    """界面内的扫码登录状态机（与 CLI 的 ``account login`` 共用 QrLoginOrchestrator）。"""
+
+    def __init__(self, config_path: Optional[Path]) -> None:
+        self._config_path = config_path
+        self._lock = threading.RLock()
+        self._orchestrator: Optional[QrLoginOrchestrator] = None
+        self._ctx: Optional[AppContext] = None
+        self._client: Optional[httpx.Client] = None
+        self._saved: List[str] = []
+        self._closed = True
+        self._error: Optional[str] = None
+
+    def _quiet_ctx(self) -> AppContext:
+        quiet = Console(file=io.StringIO(), width=160, force_terminal=False, no_color=True, highlight=False)
+        return AppContext.create(self._config_path, console=quiet)
+
+    def _close_resources_locked(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._client = None
+        if self._ctx is not None:
+            try:
+                self._ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ctx = None
+        self._closed = True
+
+    def _status_locked(self) -> Dict[str, Any]:
+        if self._orchestrator is None:
+            return {
+                "active": False,
+                "done": True,
+                "items": [],
+                "active_label": None,
+                "generation": 0,
+                "saved": [],
+                "error": None,
+            }
+        snap = self._orchestrator.snapshot()
+        return {
+            "active": not snap["done"],
+            "done": snap["done"],
+            "items": snap["items"],
+            "active_label": snap["active_label"],
+            "generation": snap["generation"],
+            "saved": list(self._saved),
+            "error": self._error,
+        }
+
+    def status(self) -> Dict[str, Any]:
+        """当前登录会话状态；完成时释放网络资源但保留最后结果供页面展示。"""
+        with self._lock:
+            status = self._status_locked()
+            if status["done"] and not self._closed:
+                self._close_resources_locked()
+            return status
+
+    def start(self, labels: Optional[List[str]] = None) -> Dict[str, Any]:
+        """开始扫码登录（labels 为空 = 所有尚未配置商店 Cookie 的启用账号）。"""
+        with self._lock:
+            if self._orchestrator is not None and not self._orchestrator.snapshot()["done"]:
+                raise RuntimeError("已有扫码登录正在进行中，请先完成或停止当前授权")
+            self._close_resources_locked()
+            ctx = self._quiet_ctx()
+            client: Optional[httpx.Client] = None
+            try:
+                accounts = []
+                if labels:
+                    for raw in labels:
+                        account = ctx.repos.accounts.get_by_label(str(raw).strip())
+                        if account is None:
+                            raise ValueError(f"未找到账号别名：[{raw}]")
+                        accounts.append(account)
+                else:
+                    for account in ctx.repos.accounts.list_all():
+                        if not account.enabled:
+                            continue
+                        try:
+                            secrets = ctx.secrets.get(account.id)
+                        except VaultError:
+                            continue
+                        if not secrets.has_store_session():
+                            accounts.append(account)
+                    if not accounts:
+                        raise ValueError("所有启用的账号都已配置商店 Cookie；如需重新授权请勾选要登录的账号")
+                proxy = ctx.config.get("http.proxy") or None
+                http_timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
+                client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
+                login = SteamWebLogin(client)
+                targets = [LoginTarget(a.id, a.label, a.steam_id64) for a in accounts]
+                saved: List[str] = []
+
+                def on_success(target: LoginTarget, cookies: Dict[str, str]) -> None:
+                    ctx.secrets.update(target.account_id, cookies=cookies)
+                    saved.append(target.label)
+
+                orchestrator = QrLoginOrchestrator(targets, login, on_success, qr_timeout=180.0)
+                self._ctx = ctx
+                self._client = client
+                self._orchestrator = orchestrator
+                self._saved = saved
+                self._closed = False
+                self._error = None
+                orchestrator.start()
+                return self._status_locked()
+            except Exception:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
+    def qr_svg(self) -> Optional[bytes]:
+        """当前二维码 SVG；无有效二维码返回 None。"""
+        with self._lock:
+            if self._orchestrator is None:
+                return None
+            try:
+                return self._orchestrator.qr_svg()
+            except RuntimeError as exc:
+                self._error = str(exc)
+                return None
+
+    def stop(self) -> Dict[str, Any]:
+        """停止当前扫码登录。"""
+        with self._lock:
+            if self._orchestrator is not None and not self._orchestrator.snapshot()["done"]:
+                self._orchestrator.stop()
+                self._orchestrator.wait(5.0)
+            return self.status()
+
+
+class GuiServer(ThreadingHTTPServer):
+    """带任务管理器 / 登录控制器 / 图片缓存 / 配置路径的 HTTP 服务器。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, config_path: Optional[Path], host: str = "127.0.0.1", port: int = 8765) -> None:
+        self.config_path = Path(config_path) if config_path is not None else None
+        self.jobs = JobManager(self.config_path)
+        self.login = LoginController(self.config_path)
+        self.images = ImageCache(self.config_path)
+        self.store_proxy = StoreProxy(self.config_path)
+        self.static_dir = STATIC_DIR
+        super().__init__((host, port), GuiRequestHandler)
+        self._serve_thread: Optional[threading.Thread] = None
+        bound_host, bound_port = self.server_address[:2]
+        self.origin = f"http://{bound_host}:{bound_port}"
+        # Steam 商店网关：独立端口、路径与 Steam 一致（/app/<id>/ 等），供内嵌商店页使用
+        self.store_gateway = StoreGateway(
+            self.store_proxy, self.static_dir, parent_origin=self.origin, host=host, port=0
+        )
+
+    @property
+    def url(self) -> str:
+        """访问地址（端口为 0 时返回系统分配的实际端口）。"""
+        host, port = self.server_address[:2]
+        return f"http://{host}:{port}/"
+
+    def start_gateway(self) -> "GuiServer":
+        """启动独立端口的 Steam 商店网关（幂等，供内嵌商店页使用）。"""
+        self.store_gateway.start_background()
+        return self
+
+    def start_background(self) -> "GuiServer":
+        """在后台线程启动 serve_forever 与商店网关（测试/嵌入用）。"""
+        self.start_gateway()
+        self._serve_thread = threading.Thread(
+            target=self.serve_forever, name="steam-manager-gui", daemon=True
+        )
+        self._serve_thread.start()
+        return self
+
+    def close(self) -> None:
+        """关闭服务线程并释放资源。"""
+        try:
+            self.shutdown()
+        finally:
+            self.server_close()
+            try:
+                self.store_gateway.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.images.close()
+            self.store_proxy.close()
+            self.login.stop()
+            try:
+                self.login.status()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def create_gui_server(
+    config_path: Optional[Path], host: str = "127.0.0.1", port: int = 8765
+) -> GuiServer:
+    """创建（未开始 serve）可视化界面服务器。"""
+    return GuiServer(config_path, host=host, port=port)
+
+
+@contextmanager
+def _quiet_context(config_path: Optional[Path]) -> Iterator[AppContext]:
+    """为一次 API 请求创建独立上下文（静默 Rich 输出）。"""
+    quiet = Console(file=io.StringIO(), width=160, force_terminal=False, no_color=True, highlight=False)
+    ctx = AppContext.create(config_path, console=quiet)
+    try:
+        yield ctx
+    finally:
+        ctx.close()
+
+
+def _add_account(ctx: AppContext, body: Dict[str, Any]) -> Dict[str, Any]:
+    """在界面中添加账号（校验规则与 CLI account add 一致）。"""
+    label = str(body.get("label") or "").strip()
+    if not label:
+        raise ValueError("账号别名不能为空")
+    steam_id = validate_steam_id64(str(body.get("steam_id") or ""))
+    country = _parse_country(body.get("country"))
+    currency = _parse_currency(body.get("currency"))
+    account_name = str(body.get("account_name") or "").strip()
+    shared_secret = str(body.get("shared_secret") or "").strip() or None
+    web_api_key = str(body.get("web_api_key") or "").strip() or None
+    if shared_secret:
+        validate_shared_secret(shared_secret)
+    guard = bool(body.get("guard")) or bool(shared_secret)
+    warnings: List[str] = []
+    try:
+        account = ctx.repos.accounts.add(
+            label=label,
+            steam_id64=steam_id,
+            account_name=account_name,
+            wallet_country=country,
+            wallet_currency=currency,
+            guard_enabled=guard,
+            enabled=True,
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(f"添加失败：别名 [{label}] 或 SteamID64 {steam_id} 已存在") from exc
+    if shared_secret or web_api_key:
+        try:
+            current = ctx.secrets.get(account.id)
+            current.shared_secret = shared_secret
+            current.web_api_key = web_api_key
+            ctx.secrets.save(current)
+        except VaultError as exc:
+            raise ValueError(f"账号已创建，但凭据加密保存失败：{exc}") from exc
+    if not country:
+        warnings.append("未配置钱包地区：愿望单比价与商店低价区判断会跳过该账号")
+    if guard and not shared_secret:
+        warnings.append("已标记启用 Steam Guard 但未配置 shared_secret：切换登录时需在 Steam 窗口手动验证")
+    warnings.append("下一步：用“扫码登录”为该账号保存商店 Cookie，然后“扫描并比价”或“扫描游戏库”")
+    return {
+        "account": {
+            "id": account.id,
+            "label": account.label,
+            "steam_id64": account.steam_id64,
+            "account_name": account.account_name,
+        },
+        "warnings": warnings,
+    }
+
+
+def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[str, Any]:
+    """保存设置页修改的配置项（校验失败不落盘）。"""
+    cfg = Config(config_path)
+    changed: List[str] = []
+    if "proxy" in body:
+        proxy = str(body.get("proxy") or "").strip()
+        if proxy and not re.match(r"^https?://", proxy, re.IGNORECASE):
+            raise ValueError("代理地址需以 http:// 或 https:// 开头，例如 http://127.0.0.1:7890")
+        cfg.set("http.proxy", proxy, save=False)
+        changed.append("http.proxy")
+    if "tolerance_cny" in body:
+        try:
+            tolerance = float(body.get("tolerance_cny"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("价格容差必须是数字") from exc
+        if tolerance < 0 or tolerance > 100000:
+            raise ValueError("价格容差需在 0 ~ 100000 之间")
+        cfg.set("wishlist.price_tolerance_cny", round(tolerance, 2), save=False)
+        changed.append("wishlist.price_tolerance_cny")
+    if "install_path" in body:
+        cfg.set("steam.install_path", str(body.get("install_path") or "").strip(), save=False)
+        changed.append("steam.install_path")
+    try:
+        policy_from_config(cfg)
+    except ValueError as exc:
+        cfg.reload()
+        raise ValueError(f"配置未保存：{exc}") from exc
+    if changed:
+        try:
+            cfg.save()
+        except OSError as exc:
+            cfg.reload()
+            raise ValueError(f"写入配置文件失败：{exc}") from exc
+    return {"saved": changed}
+
+
+class GuiRequestHandler(BaseHTTPRequestHandler):
+    """可视化界面的 HTTP 路由处理器。"""
+
+    server_version = "SteamManagerGUI/1.0"
+    protocol_version = "HTTP/1.1"
+    server: GuiServer
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003 - 基类接口
+        logger.debug("gui-http: " + fmt, *args)
+
+    # ------------------------------------------------------------------ 基础输出
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        cache_control: str = "no-store",
+        extra_headers: Optional[Dict[str, str]] = None,
+        set_cookies: Optional[List[str]] = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, value)
+        for cookie in set_cookies or []:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status)
+
+    def _error_json(self, status: int, message: str) -> None:
+        self._send_json({"error": message}, status)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("请求体不是合法 JSON") from exc
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return data
+
+    def _serve_static(self, rel: str) -> None:
+        base = self.server.static_dir.resolve()
+        target = (base / rel).resolve()
+        if base != target and base not in target.parents:
+            self._error_json(403, "forbidden")
+            return
+        if not target.is_file():
+            self._error_json(404, "not found")
+            return
+        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
+            content_type += "; charset=utf-8"
+        cache = "no-cache" if target.suffix in {".html", ".js", ".css"} else "public, max-age=3600"
+        self._send_bytes(target.read_bytes(), content_type, 200, cache)
+
+    # ------------------------------------------------------------------ GET
+    def do_GET(self) -> None:  # noqa: N802 - 基类接口
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        try:
+            if path in ("/", "/index.html"):
+                self._serve_static("index.html")
+                return
+            if path.startswith("/static/"):
+                self._serve_static(unquote(path[len("/static/"):]))
+                return
+            if path == "/favicon.ico":
+                if (self.server.static_dir / "favicon.ico").is_file():
+                    self._serve_static("favicon.ico")
+                else:
+                    self._send_bytes(b"", "image/x-icon", 204)
+                return
+            if not path.startswith("/api/"):
+                self._error_json(404, "not found")
+                return
+            self._handle_get_api(path, query)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - 兜底避免连接挂起
+            logger.exception("GET %s 失败", path)
+            self._error_json(500, str(exc) or type(exc).__name__)
+
+    def _handle_get_api(self, path: str, query: Dict[str, List[str]]) -> None:
+        if path == "/api/health":
+            self._send_json({"ok": True, "version": __version__})
+            return
+        if path == "/api/jobs":
+            self._send_json({"jobs": self.server.jobs.list(), "active": self.server.jobs.active_snapshot()})
+            return
+        if path.startswith("/api/jobs/"):
+            job = self.server.jobs.get(path[len("/api/jobs/"):])
+            if job is None:
+                self._error_json(404, "任务不存在")
+            else:
+                self._send_json(job)
+            return
+        if path == "/api/login/status":
+            self._send_json(self.server.login.status())
+            return
+        if path == "/api/login/qr.svg":
+            svg = self.server.login.qr_svg()
+            if svg is None:
+                self._error_json(404, "当前没有可用的二维码")
+            else:
+                self._send_bytes(svg, "image/svg+xml; charset=utf-8")
+            return
+        match = _IMAGE_RE.match(path)
+        if match:
+            appid = int(match.group(1))
+            kind = match.group(2)
+            try:
+                body, content_type = self.server.images.fetch(appid, kind)
+            except ImageNotFound:
+                self._error_json(404, "image not found")
+                return
+            self._send_bytes(body, content_type, 200, cache_control="public, max-age=86400")
+            return
+        if path == "/api/store/gateway":
+            self._send_json(
+                {
+                    "origin": self.server.store_gateway.origin,
+                    "port": self.server.store_gateway.server_address[1],
+                }
+            )
+            return
+        if path == "/api/store/compare":
+            try:
+                appid = _require_int((query.get("appid") or [""])[0], "appid")
+            except ValueError as exc:
+                self._error_json(400, str(exc))
+                return
+            with _quiet_context(self.server.config_path) as ctx:
+                self._send_json(gui_data.build_store_compare(ctx, appid, refresh=False))
+            return
+        if path == "/api/store/search":
+            q = (query.get("q") or [""])[0]
+            with _quiet_context(self.server.config_path) as ctx:
+                self._send_json(gui_data.search_store(ctx, q))
+            return
+        builders = {
+            "/api/home": lambda ctx: gui_data.build_home(ctx, self.server.jobs.active_snapshot()),
+            "/api/wishlist": gui_data.build_wishlist,
+            "/api/library": gui_data.build_library,
+            "/api/accounts": gui_data.build_accounts,
+            "/api/rates": gui_data.build_rates,
+            "/api/config": gui_data.build_config,
+        }
+        builder = builders.get(path)
+        if builder is None:
+            self._error_json(404, "unknown api")
+            return
+        with _quiet_context(self.server.config_path) as ctx:
+            self._send_json(builder(ctx))
+
+    # ------------------------------------------------------------------ POST
+    def do_POST(self) -> None:  # noqa: N802 - 基类接口
+        path = urlparse(self.path).path
+        try:
+            if not path.startswith("/api/"):
+                self._error_json(404, "not found")
+                return
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._error_json(400, str(exc))
+                return
+            self._handle_post_api(path, body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("POST %s 失败", path)
+            self._error_json(500, str(exc) or type(exc).__name__)
+
+    def _submit(self, kind: str, title: str, runner: Any) -> None:
+        try:
+            job = self.server.jobs.submit(kind, title, runner)
+        except JobBusyError as exc:
+            self._error_json(409, str(exc))
+            return
+        self._send_json(job, 202)
+
+    def _handle_post_api(self, path: str, body: Dict[str, Any]) -> None:
+        try:
+            if path == "/api/accounts":
+                with _quiet_context(self.server.config_path) as ctx:
+                    result = _add_account(ctx, body)
+                self._send_json(result, 201)
+                return
+            if path.startswith("/api/accounts/") and path.endswith("/enabled"):
+                label = unquote(path[len("/api/accounts/"):-len("/enabled")])
+                with _quiet_context(self.server.config_path) as ctx:
+                    account = ctx.repos.accounts.get_by_label(label)
+                    if account is None:
+                        self._error_json(404, f"未找到账号别名：[{label}]")
+                        return
+                    enabled = bool(body.get("enabled"))
+                    ctx.repos.accounts.update(account.id, enabled=enabled)
+                    self._send_json({"ok": True, "label": label, "enabled": enabled})
+                return
+            if path == "/api/config":
+                result = _update_config(self.server.config_path, body)
+                with _quiet_context(self.server.config_path) as ctx:
+                    result["config"] = gui_data.build_config(ctx)
+                self._send_json(result)
+                return
+            if path == "/api/store/compare":
+                appid = _require_int(body.get("appid"), "appid")
+                refresh = bool(body.get("refresh"))
+                with _quiet_context(self.server.config_path) as ctx:
+                    result = gui_data.build_store_compare(ctx, appid, refresh=refresh)
+                self._send_json(result)
+                return
+            if path == "/api/login/start":
+                labels = body.get("labels")
+                if labels is not None and not isinstance(labels, list):
+                    raise ValueError("labels 需为账号别名数组")
+                status = self.server.login.start(labels)
+                self._send_json(status)
+                return
+            if path == "/api/login/stop":
+                self._send_json(self.server.login.stop())
+                return
+            if path == "/api/jobs/wishlist-scan":
+                force = bool(body.get("force_rates"))
+                self._submit(
+                    "wishlist-scan",
+                    "扫描愿望单并比价（DRY-RUN）",
+                    lambda ctx, job: job_wishlist_sync(ctx, job, dry_run=True, force_rates=force),
+                )
+                return
+            if path == "/api/jobs/wishlist-apply":
+                self._submit(
+                    "wishlist-apply",
+                    "执行愿望单增删（真正修改 Steam）",
+                    lambda ctx, job: job_wishlist_sync(ctx, job, dry_run=False, force_rates=bool(body.get("force_rates"))),
+                )
+                return
+            if path == "/api/jobs/wishlist-add":
+                appid = _require_int(body.get("appid"), "appid")
+                name = str(body.get("name") or "").strip() or None
+                self._submit(
+                    "wishlist-add",
+                    f"加入愿望单（AppID {appid}）",
+                    lambda ctx, job: job_wishlist_add(ctx, job, appid=appid, hint_name=name),
+                )
+                return
+            if path == "/api/jobs/wishlist-remove":
+                appid = _require_int(body.get("appid"), "appid")
+                self._submit(
+                    "wishlist-remove",
+                    f"从愿望单移除（AppID {appid}）",
+                    lambda ctx, job: job_wishlist_remove(ctx, job, appid=appid),
+                )
+                return
+            if path == "/api/jobs/library-scan":
+                self._submit("library-scan", "扫描游戏库（直接拥有 + 家庭组 + 中文名）", job_library_scan)
+                return
+            if path == "/api/jobs/rates-refresh":
+                self._submit("rates-refresh", "刷新汇率并重算报价", job_rates_refresh)
+                return
+            if path == "/api/jobs/launch":
+                appid = _require_int(body.get("appid"), "appid")
+                account = str(body.get("account") or "").strip()
+                if not account:
+                    raise ValueError("缺少 account（启动账号别名）")
+                self._submit(
+                    "launch",
+                    f"启动游戏（AppID {appid}，账号 {account}）",
+                    lambda ctx, job: job_launch(ctx, job, appid=appid, account_label=account),
+                )
+                return
+            self._error_json(404, "unknown api")
+        except ValueError as exc:
+            self._error_json(400, str(exc))
+        except RuntimeError as exc:
+            self._error_json(409, str(exc))
+
+    # ------------------------------------------------------------------ DELETE
+    def do_DELETE(self) -> None:  # noqa: N802 - 基类接口
+        path = urlparse(self.path).path
+        try:
+            if path.startswith("/api/accounts/"):
+                label = unquote(path[len("/api/accounts/"):])
+                with _quiet_context(self.server.config_path) as ctx:
+                    account = ctx.repos.accounts.get_by_label(label)
+                    if account is None:
+                        self._error_json(404, f"未找到账号别名：[{label}]")
+                        return
+                    ctx.repos.accounts.remove(account.id)
+                self._send_json({"ok": True, "label": label})
+                return
+            self._error_json(404, "unknown api")
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("DELETE %s 失败", path)
+            self._error_json(500, str(exc) or type(exc).__name__)
+
+
+def _require_int(value: Any, name: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是整数") from exc

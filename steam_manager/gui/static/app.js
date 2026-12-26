@@ -1,0 +1,1538 @@
+/* Steam 管家助手 · 本地可视界面前端（无外部依赖） */
+(function () {
+  'use strict';
+
+  var PALETTE = ['#66c0f4', '#a4d007', '#e5b567', '#e0625a', '#c084fc', '#4dd4ac', '#f472b6', '#60a5fa', '#fb923c'];
+
+  var state = {
+    page: 'home',
+    data: {},
+    jobsData: { jobs: [] },
+    activeJobId: null,
+    jobPoll: null,
+    modalOnClose: null,
+    loginPoll: null,
+    loginStatus: null,
+    store: { gatewayOrigin: '', url: '', appid: null, pageTitle: '', compare: null, compareLoading: false, compareRefreshing: false, compareError: '', history: [], histIndex: 0 },
+    filters: {
+      wishlist: { q: '', sort: 'default', onlyActions: false },
+      library: { q: '', account: '', mode: 'all', sort: 'name' }
+    }
+  };
+  var modalLocked = false;
+
+  var PAGE_TITLES = {
+    home: '首页',
+    wishlist: '愿望单汇总',
+    library: '游戏库',
+    store: 'Steam 商店',
+    accounts: '账号',
+    rates: '汇率',
+    settings: '设置'
+  };
+
+  function $(sel) { return document.querySelector(sel); }
+  function $$(sel) { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
+  function accountColor(label) {
+    var text = String(label || '');
+    var hash = 0;
+    for (var i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+    return PALETTE[hash % PALETTE.length];
+  }
+
+  function fmtTime(value) { return value ? String(value) : '-'; }
+
+  function statusText(status) {
+    return ({ running: '执行中', success: '已完成', failed: '失败' })[status] || status;
+  }
+
+  function actionLabel(action) {
+    if (action === 'add') return '<span class="chip green">添加</span>';
+    if (action === 'remove') return '<span class="chip yellow">移除</span>';
+    return esc(action);
+  }
+
+  function resultLabel(result) {
+    if (result === 'success') return '<span class="chip green">成功</span>';
+    if (result === 'auth_error') return '<span class="chip red">会话失效</span>';
+    if (result === 'failed') return '<span class="chip red">失败</span>';
+    return esc(result);
+  }
+
+  async function api(path, options) {
+    options = options || {};
+    var method = options.method || 'GET';
+    var init = { method: method, headers: {} };
+    if (options.body !== undefined && options.body !== null) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+    var resp;
+    try {
+      resp = await fetch(path, init);
+    } catch (err) {
+      throw new Error('无法连接本地服务：' + err.message);
+    }
+    var text = await resp.text();
+    var data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (e) { data = { error: text.slice(0, 300) }; }
+    }
+    if (!resp.ok) {
+      var error = new Error((data && data.error) || ('请求失败（HTTP ' + resp.status + '）'));
+      error.status = resp.status;
+      throw error;
+    }
+    return data || {};
+  }
+
+  /* ------------------------------------------------------------ Toast / Modal */
+  function toast(message, kind) {
+    kind = kind || 'info';
+    var box = document.getElementById('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    el.textContent = message;
+    box.appendChild(el);
+    setTimeout(function () {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.25s ease';
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 280);
+    }, kind === 'error' ? 6500 : 4200);
+  }
+
+  function openModal(html, options) {
+    options = options || {};
+    var root = document.getElementById('modalRoot');
+    root.innerHTML = '<div class="modal ' + (options.narrow ? 'narrow ' : '') + (options.wide ? 'wide ' : '') + '">' + html + '</div>';
+    root.classList.remove('hidden');
+    state.modalOnClose = options.onClose || null;
+    $$('#modalRoot [data-close]').forEach(function (btn) {
+      btn.addEventListener('click', function () { closeModal(); });
+    });
+    root.onclick = function (event) { if (event.target === root) closeModal(); };
+  }
+
+  function closeModal(force) {
+    if (modalLocked && !force) {
+      toast('任务还在执行中，请等它结束再关闭窗口', 'info');
+      return;
+    }
+    var root = document.getElementById('modalRoot');
+    root.classList.add('hidden');
+    root.innerHTML = '';
+    root.onclick = null;
+    modalLocked = false;
+    var cb = state.modalOnClose;
+    state.modalOnClose = null;
+    if (cb) { try { cb(); } catch (e) { /* ignore */ } }
+  }
+
+  function confirmDialog(options) {
+    return new Promise(function (resolve) {
+      var requireYes = !!options.requireYes;
+      var yesHtml = requireYes
+        ? '<div class="field" style="margin-top:14px"><label>请输入 YES 确认（防止误操作）</label><input class="input" id="confirmYesInput" placeholder="YES" autocomplete="off"></div>'
+        : '';
+      openModal(
+        '<div class="modal-head"><h3 class="modal-title">' + esc(options.title || '确认') + '</h3><button class="modal-close" data-close>×</button></div>' +
+        '<div class="modal-body"><div style="line-height:1.9;color:#c7d5e0">' + (options.message || '') + '</div>' + yesHtml + '</div>' +
+        '<div class="modal-foot"><button class="btn ghost" id="confirmCancel">取消</button><button class="btn ' + (options.danger ? 'danger' : 'primary') + '" id="confirmOk">' + esc(options.confirmText || '确认') + '</button></div>',
+        { narrow: true }
+      );
+      var root = document.getElementById('modalRoot');
+      var finished = false;
+      function finish(value) {
+        if (finished) return;
+        finished = true;
+        state.modalOnClose = null;
+        root.classList.add('hidden');
+        root.innerHTML = '';
+        root.onclick = null;
+        resolve(value);
+      }
+      root.querySelectorAll('[data-close]').forEach(function (b) { b.addEventListener('click', function () { finish(false); }); });
+      root.onclick = function (e) { if (e.target === root) finish(false); };
+      document.getElementById('confirmCancel').addEventListener('click', function () { finish(false); });
+      document.getElementById('confirmOk').addEventListener('click', function () {
+        if (requireYes) {
+          var input = document.getElementById('confirmYesInput');
+          if (!input || input.value.trim().toUpperCase() !== 'YES') {
+            toast('请输入 YES 后再确认', 'warn');
+            return;
+          }
+        }
+        finish(true);
+      });
+    });
+  }
+
+  /* ------------------------------------------------------------ 图片 */
+  window.__imgError = function (img) {
+    var list = (img.dataset.fallbacks || '').split('|').filter(Boolean);
+    if (list.length) {
+      img.dataset.fallbacks = list.slice(1).join('|');
+      img.src = list[0];
+      return;
+    }
+    img.style.display = 'none';
+    var wrap = img.closest('.img-wrap');
+    if (wrap) {
+      var ph = wrap.querySelector('.img-fallback');
+      if (ph) ph.classList.add('show');
+    }
+  };
+
+  var FALLBACK_CHAIN = {
+    header: ['capsule_big', 'capsule', 'library_hero', 'library'],
+    capsule_big: ['header', 'library_hero', 'library'],
+    capsule: ['header', 'capsule_big'],
+    library: ['capsule_big', 'header', 'library_hero'],
+    library_hero: ['capsule_big', 'header', 'library'],
+    logo: []
+  };
+
+  function gameImg(appid, type, alt, extraClass) {
+    var chain = FALLBACK_CHAIN[type] || [];
+    var fallbacks = chain.map(function (t) { return '/api/image/' + appid + '/' + t; }).join('|');
+    var initial = esc((alt || '?').slice(0, 1).toUpperCase());
+    return '<div class="img-wrap ' + (extraClass || '') + '">' +
+      '<img src="/api/image/' + appid + '/' + type + '" data-fallbacks="' + fallbacks + '" alt="' + esc(alt || '') + '" loading="lazy" onerror="window.__imgError(this)">' +
+      '<div class="img-fallback"><span>' + initial + '</span></div>' +
+      '</div>';
+  }
+
+  /* ------------------------------------------------------------ 任务 */
+  function updateSideJob(job) {
+    var el = document.getElementById('sideJob');
+    if (!el) return;
+    if (job && job.status === 'running') {
+      el.textContent = '⏳ 正在执行：' + job.title;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
+  function stopJobPoll() {
+    if (state.jobPoll) {
+      clearInterval(state.jobPoll);
+      state.jobPoll = null;
+    }
+  }
+
+  function renderJobModal(job) {
+    var log = document.getElementById('jobLog');
+    if (!log) return;
+    var lines = (job.lines || []).map(function (line) {
+      return '<div class="ln ' + esc(line.level) + '"><span class="tm">' + esc(line.time) + '</span><span class="tx">' + esc(line.text) + '</span></div>';
+    }).join('');
+    log.innerHTML = lines || '<div class="muted">等待日志输出…</div>';
+    log.scrollTop = log.scrollHeight;
+    var badge = document.getElementById('jobStatus');
+    if (badge) {
+      badge.className = 'job-status ' + job.status;
+      badge.textContent = statusText(job.status);
+    }
+    var resultBox = document.getElementById('jobResult');
+    if (resultBox) {
+      if (job.status === 'success') {
+        var msg = (job.result && job.result.message) || '任务已完成';
+        resultBox.innerHTML = '<div class="job-result success">✓ ' + esc(msg) + '</div>';
+      } else if (job.status === 'failed') {
+        resultBox.innerHTML = '<div class="job-result failed">✗ ' + esc(job.error || '任务失败') + '</div>';
+      } else {
+        resultBox.innerHTML = '';
+      }
+    }
+    updateSideJob(job);
+  }
+
+  function openJobModal(job) {
+    modalLocked = job.status === 'running';
+    state.activeJobId = job.id;
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">' + esc(job.title || '任务') + '</h3>' +
+      '<span class="job-status ' + job.status + '" id="jobStatus">' + statusText(job.status) + '</span>' +
+      '<button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body"><div class="job-log" id="jobLog"></div><div id="jobResult"></div></div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>关闭</button></div>',
+      { wide: true }
+    );
+    renderJobModal(job);
+  }
+
+  function pollJob(jobId) {
+    stopJobPoll();
+    state.jobPoll = setInterval(function () {
+      api('/api/jobs/' + encodeURIComponent(jobId)).then(function (job) {
+        if (document.getElementById('jobLog')) renderJobModal(job);
+        if (job.status !== 'running') {
+          stopJobPoll();
+          modalLocked = false;
+          state.activeJobId = null;
+          updateSideJob(null);
+          if (state.page) loadPage(state.page, { silent: true });
+          if (job.status === 'failed') {
+            toast('任务失败：' + (job.error || ''), 'error');
+          } else if (job.result && job.result.message) {
+            toast(job.result.message, 'success');
+          }
+        }
+      }).catch(function () { /* 服务暂不可达时继续重试 */ });
+    }, 650);
+  }
+
+  function runJob(url, body, title) {
+    return api(url, { method: 'POST', body: body || {} }).then(function (job) {
+      openJobModal(job);
+      pollJob(job.id);
+    }).catch(function (err) {
+      if (err.status === 409) toast(err.message, 'warn');
+      else toast(err.message, 'error');
+    });
+  }
+
+  function openJobModalById(jobId) {
+    api('/api/jobs/' + encodeURIComponent(jobId)).then(function (job) {
+      openJobModal(job);
+      if (job.status === 'running') pollJob(job.id);
+    }).catch(function (err) { toast(err.message, 'error'); });
+  }
+
+  function confirmApplyWishlist() {
+    confirmDialog({
+      title: '执行愿望单增删（会修改 Steam 愿望单）',
+      message: '将先重新扫描各账号愿望单与各区报价，然后<b>真正调用 Steam 接口</b>：把目标低价区账号缺少的游戏加进愿望单，把非目标账号里的移出。<br>建议先点“扫描并比价（预览）”确认计划清单；操作明细会实时显示在日志窗口。',
+      confirmText: '确认执行（修改 Steam）',
+      danger: true,
+      requireYes: true
+    }).then(function (ok) {
+      if (ok) runJob('/api/jobs/wishlist-apply', {}, '执行愿望单增删');
+    });
+  }
+
+  /* ------------------------------------------------------------ 导航 / 加载 */
+  function setActiveNav(page) {
+    $$('#nav .nav-item').forEach(function (a) {
+      a.classList.toggle('active', a.dataset.page === page);
+    });
+  }
+
+  function setNavCount(id, value) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    if (value > 0) {
+      el.textContent = String(value);
+      el.style.display = '';
+    } else {
+      el.style.display = 'none';
+    }
+  }
+
+  function updateNavCountsFromData() {
+    var wl = null;
+    var lib = null;
+    if (state.data.home) {
+      wl = state.data.home.wishlist.total;
+      lib = state.data.home.library.total;
+    }
+    if (state.page === 'wishlist' && state.data.wishlist) wl = state.data.wishlist.stats.total;
+    if (state.page === 'library' && state.data.library) lib = state.data.library.stats.total;
+    if (wl !== null) setNavCount('navWishlistCount', wl);
+    if (lib !== null) setNavCount('navLibraryCount', lib);
+  }
+
+  function renderPage() {
+    setActiveNav(state.page);
+    var pageEl = document.getElementById('page');
+    if (pageEl) pageEl.classList.toggle('store-page', state.page === 'store');
+    try {
+      if (state.page === 'home' && state.data.home) renderHome();
+      else if (state.page === 'wishlist' && state.data.wishlist) renderWishlist();
+      else if (state.page === 'library' && state.data.library) renderLibrary();
+      else if (state.page === 'store') renderStore();
+      else if (state.page === 'accounts' && state.data.accounts) renderAccounts();
+      else if (state.page === 'rates' && state.data.rates) renderRates();
+      else if (state.page === 'settings' && state.data.config) renderSettings();
+    } catch (err) {
+      document.getElementById('page').innerHTML = '<div class="empty"><h3>页面渲染出错</h3><p>' + esc(err.message) + '</p></div>';
+    }
+  }
+
+  async function loadPage(page, options) {
+    options = options || {};
+    page = page || state.page;
+    if (!PAGE_TITLES[page]) page = 'home';
+    state.page = page;
+    setActiveNav(page);
+    document.getElementById('pageTitle').textContent = PAGE_TITLES[page];
+    document.getElementById('pageSub').textContent = '加载中…';
+    var pageEl = document.getElementById('page');
+    if (pageEl) pageEl.classList.toggle('store-page', page === 'store');
+    if (page === 'store' && options.silent && document.getElementById('storeFrame')) {
+      // 商店页已嵌入：任务结束等静默刷新时只更新侧栏，绝不重建 iframe（避免 Steam 页面被重置）
+      document.getElementById('pageSub').textContent = '真实 Steam 商店页（免登录浏览）· 右侧自动显示比价与愿望单';
+      refreshStoreSide();
+      return;
+    }
+    if (!options.silent) {
+      pageEl.innerHTML = '<div class="loading-box"><span class="spinner"></span>正在加载…</div>';
+    }
+    try {
+      if (page === 'home') {
+        state.data.home = await api('/api/home');
+        state.jobsData = await api('/api/jobs');
+      } else if (page === 'wishlist') {
+        state.data.wishlist = await api('/api/wishlist');
+      } else if (page === 'library') {
+        state.data.library = await api('/api/library');
+      } else if (page === 'accounts') {
+        state.data.accounts = await api('/api/accounts');
+      } else if (page === 'rates') {
+        state.data.rates = await api('/api/rates');
+      } else if (page === 'settings') {
+        state.data.config = await api('/api/config');
+      } else if (page === 'store') {
+        if (!state.data.accounts) {
+          try { state.data.accounts = await api('/api/accounts'); } catch (e) { /* ignore */ }
+        }
+        if (!state.data.config) {
+          try { state.data.config = await api('/api/config'); } catch (e2) { /* ignore */ }
+        }
+      }
+      renderPage();
+      updateNavCountsFromData();
+    } catch (err) {
+      document.getElementById('page').innerHTML = '<div class="empty"><h3>加载失败</h3><p>' + esc(err.message) + '</p><button class="btn primary" id="retryLoad">重试</button></div>';
+      var btn = document.getElementById('retryLoad');
+      if (btn) btn.onclick = function () { loadPage(page); };
+      document.getElementById('pageSub').textContent = '';
+    }
+  }
+
+  /* ------------------------------------------------------------ 首页 */
+  function renderHome() {
+    var d = state.data.home;
+    var jobs = (state.jobsData && state.jobsData.jobs) || [];
+    var wl = d.wishlist;
+    var lib = d.library;
+    var acc = d.accounts;
+    var rates = d.rates;
+    var rateText = rates.today_ready ? '今日汇率已就绪' : (rates.rows.length ? '部分使用历史缓存' : '尚未获取');
+    var rateDetail = rates.rows.filter(function (r) { return !r.is_base; }).map(function (r) {
+      return esc(r.currency) + ' ' + Number(r.rate).toFixed(4);
+    }).slice(0, 4).join(' · ');
+
+    document.getElementById('topActions').innerHTML = '<button class="btn ghost" id="homeRefresh">刷新</button>';
+    document.getElementById('homeRefresh').onclick = function () { loadPage('home'); };
+
+    var auditRows = (d.audit || []).map(function (e) {
+      return '<tr><td class="mono">' + esc(e.created_at) + '</td><td>' + esc(e.account_label || '-') + '</td><td>' + actionLabel(e.action) + '</td><td class="mono">' + e.appid + '</td><td>' + resultLabel(e.result) + '</td><td class="muted">' + esc(e.detail) + '</td></tr>';
+    }).join('');
+    var jobItems = jobs.slice(0, 8).map(function (j) {
+      return '<div class="job-item" data-job="' + esc(j.id) + '"><span class="job-status ' + j.status + '">' + statusText(j.status) + '</span><span class="jt">' + esc(j.title) + '</span><span class="jm">' + esc((j.created_at || '').slice(5)) + '</span></div>';
+    }).join('');
+
+    var html = '' +
+      '<div class="home-hero">' +
+      '<h1>Steam 管家助手</h1>' +
+      '<p>多地区愿望单比价与自动调度 · 多账号游戏库（含 Steam 家庭共享）与一键启动 · 内嵌真实 Steam 商店。界面只在本机运行，所有账号与凭据保存在本机数据目录。</p>' +
+      '<div class="hero-actions">' +
+      '<button class="btn primary" id="heroScan">扫描愿望单并比价（预览）</button>' +
+      '<button class="btn warn" id="heroApply">执行愿望单增删</button>' +
+      '<button class="btn" id="heroLibScan">扫描游戏库</button>' +
+      '<button class="btn ghost" id="heroRates">刷新汇率</button>' +
+      '</div></div>' +
+      '<div class="stat-grid">' +
+      '<div class="stat-card"><div class="stat-label">启用账号</div><div class="stat-value">' + acc.enabled + '<span class="unit">/ ' + acc.total + ' 个</span></div><div class="stat-foot"><span class="sf-dot ' + (acc.with_cookie === acc.enabled && acc.enabled > 0 ? 'ok' : 'warn') + '"></span>' + acc.with_cookie + ' 个已配置商店 Cookie</div></div>' +
+      '<div class="stat-card"><div class="stat-label">愿望单汇总</div><div class="stat-value">' + wl.total + '<span class="unit">款游戏</span></div><div class="stat-foot"><span class="sf-dot ok"></span>待添加 ' + wl.adds + '<span class="sf-sep"></span><span class="sf-dot warn"></span>待移除 ' + wl.removes + '</div></div>' +
+      '<div class="stat-card"><div class="stat-label">游戏库</div><div class="stat-value">' + lib.total + '<span class="unit">款游戏</span></div><div class="stat-foot"><span class="sf-dot ok"></span>直接拥有 ' + lib.direct_games + '<span class="sf-sep"></span><span class="sf-dot info"></span>家庭共享 ' + lib.family_only_games + '</div></div>' +
+      '<div class="stat-card"><div class="stat-label">汇率（基准 ' + esc(rates.base) + '）</div><div class="stat-value stat-text">' + esc(rateText) + '</div><div class="stat-foot">' + esc(rateDetail || '暂无数据') + '</div></div>' +
+      '</div>' +
+      '<div class="two-col">' +
+      '<div class="card"><div class="card-title">最近任务 <span class="muted small">（点开查看日志）</span></div>' + (jobItems ? '<div class="job-list">' + jobItems + '</div>' : '<div class="muted">还没有任务记录</div>') + '</div>' +
+      '<div class="card"><div class="card-title">最近愿望单操作</div>' + (auditRows ? '<table class="table"><thead><tr><th>时间</th><th>账号</th><th>动作</th><th>游戏</th><th>结果</th><th>详情</th></tr></thead><tbody>' + auditRows + '</tbody></table>' : '<div class="muted">暂无审计记录</div>') + '</div>' +
+      '</div>';
+
+    document.getElementById('page').innerHTML = html;
+    document.getElementById('pageSub').textContent = '版本 ' + d.version + ' · 数据更新于 ' + fmtTime(d.generated_at);
+    document.getElementById('versionLabel').textContent = 'v' + d.version + ' · 本地可视化界面';
+
+    document.getElementById('heroScan').onclick = function () { runJob('/api/jobs/wishlist-scan', {}, '扫描愿望单并比价'); };
+    document.getElementById('heroApply').onclick = confirmApplyWishlist;
+    document.getElementById('heroLibScan').onclick = function () { runJob('/api/jobs/library-scan', {}, '扫描游戏库'); };
+    document.getElementById('heroRates').onclick = function () { runJob('/api/jobs/rates-refresh', {}, '刷新汇率'); };
+    $$('.job-item').forEach(function (el) { el.onclick = function () { openJobModalById(el.dataset.job); }; });
+  }
+
+  /* ------------------------------------------------------------ 愿望单 */
+  function priceChipHtml(offer) {
+    var cls = ['price-chip'];
+    if (offer.is_lowest) cls.push('lowest');
+    if (offer.is_target) cls.push('target');
+    if (!offer.available || offer.price_missing) cls.push('unavailable');
+    var tags = [];
+    if (offer.is_lowest) tags.push('<span class="pc-tag lowest">最低</span>');
+    if (offer.is_target) tags.push('<span class="pc-tag target">目标</span>');
+    if (offer.in_wishlist) tags.push('<span class="pc-tag inwl">已加愿望单</span>');
+    var priceLine;
+    if (!offer.available) {
+      priceLine = '<span class="local" style="color:#ffb1ab">锁区/不可售</span>';
+    } else if (offer.price_missing) {
+      priceLine = '<span class="local" style="color:#ffb1ab">汇率缺失</span>';
+    } else if (offer.price_minor === 0) {
+      priceLine = '<span class="local" style="color:#c8ee62">免费</span><span class="cny">≈ ¥0.00</span>';
+    } else {
+      priceLine = '<span class="local">' + esc(offer.local_price || '-') + '</span><span class="cny">≈ ¥' + (offer.price_cny !== null && offer.price_cny !== undefined ? Number(offer.price_cny).toFixed(2) : '-') + '</span>';
+    }
+    return '<div class="' + cls.join(' ') + '">' +
+      '<div class="pc-top"><span class="dot" style="background:' + accountColor(offer.account_label) + '"></span><span class="who">' + esc(offer.account_label) + '</span><span class="cc">' + esc((offer.country || '').toUpperCase() || '-') + (offer.currency ? ' · ' + esc(offer.currency) : '') + '</span></div>' +
+      '<div class="pc-price">' + priceLine + '</div>' +
+      (tags.length ? '<div class="pc-tags">' + tags.join('') + '</div>' : '') +
+      '</div>';
+  }
+
+  function wlRowHtml(game, data) {
+    var offeredIds = {};
+    game.offers.forEach(function (o) { offeredIds[o.account_id] = true; });
+    var missing = data.accounts.filter(function (a) { return !offeredIds[a.id]; });
+    var offerHtml = game.offers.map(priceChipHtml).join('') + missing.map(function (a) {
+      return '<div class="price-chip unavailable"><div class="pc-top"><span class="dot" style="background:' + accountColor(a.label) + '"></span><span class="who">' + esc(a.label) + '</span><span class="cc">' + esc((a.country || '').toUpperCase() || '-') + '</span></div><div class="pc-price"><span class="local" style="color:#8f98a0">未获取报价</span></div></div>';
+    }).join('');
+    var actionsHtml = game.actions.map(function (a) {
+      return '<span class="act-badge ' + (a.action === 'add' ? 'add' : 'remove') + '" title="' + esc(a.reason) + '">' + (a.action === 'add' ? '＋ 添加' : '－ 移除') + ' ' + esc(a.account_label) + (a.price_cny !== null && a.price_cny !== undefined ? ' · ¥' + Number(a.price_cny).toFixed(2) : '') + '</span>';
+    }).join('');
+    var notesHtml = (game.notes && game.notes.length) ? '<div class="wl-notes">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
+    var inWlText = game.in_wishlist_accounts.length ? ('已在 ' + game.in_wishlist_accounts.length + ' 个愿望单') : '未加愿望单';
+    var minPrice = game.min_price_cny !== null && game.min_price_cny !== undefined ? '¥' + Number(game.min_price_cny).toFixed(2) : '—';
+    return '<div class="wl-row" data-appid="' + game.appid + '">' +
+      '<div>' + gameImg(game.appid, 'header', game.name, 'wl-media') + '</div>' +
+      '<div class="wl-main">' +
+      '<div class="wl-head"><h3 class="wl-title">' + esc(game.name) + '</h3>' + (game.name_en ? '<span class="wl-title-en">' + esc(game.name_en) + '</span>' : '') + '<span class="wl-appid">AppID ' + game.appid + '</span>' + '<span class="wl-inwl ' + (game.in_wishlist_accounts.length ? 'on' : '') + '">' + esc(inWlText) + '</span>' + (game.actions.length ? '<span class="chip blue">待操作 ' + game.actions.length + '</span>' : '') + '</div>' +
+      '<div class="wl-prices">' + offerHtml + '</div>' +
+      (actionsHtml ? '<div class="wl-actions-line">' + actionsHtml + '</div>' : '') +
+      notesHtml +
+      '</div>' +
+      '<div class="wl-side">' +
+      '<div class="min-price"><div class="num">' + minPrice + '</div><div class="lbl">最低价（CNY）</div></div>' +
+      '<div class="wl-side-btns">' +
+      '<a class="btn ghost xs" href="https://store.steampowered.com/app/' + game.appid + '/" target="_blank" rel="noopener">Steam 商店页 ↗</a>' +
+      '<button class="btn danger xs" data-remove="' + game.appid + '">从愿望单移除</button>' +
+      '</div></div></div>';
+  }
+
+  function renderWishlistList() {
+    var data = state.data.wishlist;
+    var f = state.filters.wishlist;
+    var games = data.games.slice();
+    var keyword = f.q.trim().toLowerCase();
+    if (keyword) {
+      games = games.filter(function (g) {
+        if (g.name.toLowerCase().indexOf(keyword) >= 0) return true;
+        if ((g.name_en || '').toLowerCase().indexOf(keyword) >= 0) return true;
+        if (String(g.appid) === keyword) return true;
+        return g.offers.some(function (o) { return o.account_label.toLowerCase().indexOf(keyword) >= 0; });
+      });
+    }
+    if (f.onlyActions) games = games.filter(function (g) { return g.actions.length > 0; });
+    var sorters = {
+      default: function (a, b) { return ((b.actions.length > 0) - (a.actions.length > 0)) || a.name.localeCompare(b.name, 'zh-CN'); },
+      price_asc: function (a, b) { return (a.min_price_cny === null ? 1e9 : a.min_price_cny) - (b.min_price_cny === null ? 1e9 : b.min_price_cny); },
+      price_desc: function (a, b) { return (b.min_price_cny === null ? -1 : b.min_price_cny) - (a.min_price_cny === null ? -1 : a.min_price_cny); },
+      name: function (a, b) { return a.name.localeCompare(b.name, 'zh-CN'); },
+      actions: function (a, b) { return b.actions.length - a.actions.length; }
+    };
+    games.sort(sorters[f.sort] || sorters.default);
+    var countEl = document.getElementById('wlCount');
+    if (countEl) countEl.textContent = '显示 ' + games.length + ' / ' + data.games.length + ' 款';
+    var list = document.getElementById('wlList');
+    if (!list) return;
+    if (!games.length) {
+      if (data.games.length) {
+        list.innerHTML = '<div class="empty"><h3>没有符合条件的游戏</h3><p>调整搜索词或取消“只看待操作”。</p></div>';
+      } else {
+        list.innerHTML = '<div class="empty"><h3>愿望单汇总还没有数据</h3><p>先点右上角“扫描并比价”抓取各账号的愿望单与各区价格；<br>也可以去 <b>Steam 商店</b> 页搜索游戏并“加入愿望单”，程序会自动把它加入低价区账号。</p><button class="btn primary" id="wlEmptyScan">扫描并比价</button> <button class="btn ghost" id="wlEmptyStore">去 Steam 商店</button></div>';
+        document.getElementById('wlEmptyScan').onclick = function () { runJob('/api/jobs/wishlist-scan', {}, '扫描愿望单并比价'); };
+        document.getElementById('wlEmptyStore').onclick = function () { location.hash = 'store'; };
+      }
+      return;
+    }
+    list.innerHTML = games.map(function (g) { return wlRowHtml(g, data); }).join('');
+    $$('#wlList .wl-row').forEach(function (row) {
+      row.addEventListener('click', function (event) {
+        if (event.target.closest('button, a')) return;
+        var appid = Number(row.dataset.appid);
+        var game = data.games.find(function (x) { return x.appid === appid; });
+        if (game) openWishlistDetail(game);
+      });
+    });
+    $$('#wlList [data-remove]').forEach(function (btn) {
+      btn.addEventListener('click', function (event) {
+        event.stopPropagation();
+        var appid = Number(btn.dataset.remove);
+        var game = data.games.find(function (x) { return x.appid === appid; });
+        confirmDialog({
+          title: '从愿望单移除',
+          message: '确定从所有账号的 Steam 愿望单中移除 <b>' + esc(game ? game.name : appid) + '</b>（AppID ' + appid + '）吗？',
+          confirmText: '移除',
+          danger: true
+        }).then(function (ok) {
+          if (ok) runJob('/api/jobs/wishlist-remove', { appid: appid }, '从愿望单移除');
+        });
+      });
+    });
+  }
+
+  function renderWishlist() {
+    var data = state.data.wishlist;
+    var f = state.filters.wishlist;
+    document.getElementById('topActions').innerHTML =
+      '<button class="btn primary" id="wlScan">扫描并比价</button>' +
+      '<button class="btn warn" id="wlApply">执行增删</button>' +
+      '<button class="btn ghost" id="wlRates">刷新汇率</button>' +
+      '<button class="btn ghost" id="wlRefresh">刷新</button>';
+    document.getElementById('wlScan').onclick = function () { runJob('/api/jobs/wishlist-scan', {}, '扫描愿望单并比价'); };
+    document.getElementById('wlApply').onclick = confirmApplyWishlist;
+    document.getElementById('wlRates').onclick = function () { runJob('/api/jobs/rates-refresh', {}, '刷新汇率'); };
+    document.getElementById('wlRefresh').onclick = function () { loadPage('wishlist'); };
+
+    var accountsHtml = data.accounts.map(function (a) {
+      return '<span class="account-chip"><span class="dot" style="background:' + accountColor(a.label) + '"></span>' + esc(a.label) + ' <span class="muted">' + esc((a.country || '').toUpperCase() || '-') + '/' + esc(a.currency || '-') + '</span></span>';
+    }).join('');
+    var options = [
+      ['default', '默认（待操作优先）'],
+      ['price_asc', '最低价从低到高'],
+      ['price_desc', '最低价从高到低'],
+      ['name', '名称'],
+      ['actions', '待操作数量']
+    ].map(function (pair) {
+      return '<option value="' + pair[0] + '"' + (f.sort === pair[0] ? ' selected' : '') + '>' + pair[1] + '</option>';
+    }).join('');
+
+    document.getElementById('page').innerHTML =
+      '<div class="card" style="padding:14px 18px;margin-bottom:14px">' +
+      '<div class="wl-summary">' +
+      '<span class="chip blue">共 ' + data.stats.total + ' 款游戏</span>' +
+      '<span class="chip green">待添加 ' + data.stats.adds + '</span>' +
+      '<span class="chip yellow">待移除 ' + data.stats.removes + '</span>' +
+      '<span class="chip">容差 ¥' + Number(data.tolerance_cny).toFixed(2) + '</span>' +
+      '<span class="chip dim">上次扫描：' + esc(data.last_scanned || '尚未扫描') + '</span>' +
+      '<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">' + accountsHtml + '</span>' +
+      '</div>' +
+      '<div class="muted small">每款游戏列出各账号钱包地区的本地价格与折合人民币（¥）：绿色 = 最低价，目标 = 差价在容差内的低价区账号（会自动加入/保留愿望单）；点卡片看详情，点“从愿望单移除”会真实修改 Steam。</div>' +
+      '</div>' +
+      '<div class="toolbar">' +
+      '<input class="input" type="search" id="wlSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '">' +
+      '<select class="select" id="wlSort">' + options + '</select>' +
+      '<label class="chip ' + (f.onlyActions ? 'green' : 'dim') + '" style="cursor:pointer"><input type="checkbox" id="wlOnlyActions"' + (f.onlyActions ? ' checked' : '') + ' style="accent-color:#a4d007"> 只看待操作</label>' +
+      '<span class="muted small" id="wlCount"></span>' +
+      '</div>' +
+      '<div id="wlList" class="wl-list"></div>';
+
+    document.getElementById('wlSearch').addEventListener('input', function (e) { f.q = e.target.value; renderWishlistList(); });
+    document.getElementById('wlSort').addEventListener('change', function (e) { f.sort = e.target.value; renderWishlistList(); });
+    document.getElementById('wlOnlyActions').addEventListener('change', function (e) {
+      f.onlyActions = e.target.checked;
+      e.target.closest('label').className = 'chip ' + (f.onlyActions ? 'green' : 'dim');
+      renderWishlistList();
+    });
+    document.getElementById('pageSub').textContent = '共 ' + data.stats.total + ' 款 · 待添加 ' + data.stats.adds + ' · 待移除 ' + data.stats.removes + ' · 容差 ¥' + Number(data.tolerance_cny).toFixed(2);
+    renderWishlistList();
+  }
+
+  function openWishlistDetail(game) {
+    var rows = game.offers.map(function (o) {
+      var flags = [];
+      if (o.is_lowest) flags.push('<span class="pc-tag lowest">最低</span>');
+      if (o.is_target) flags.push('<span class="pc-tag target">目标</span>');
+      if (o.in_wishlist) flags.push('<span class="pc-tag inwl">已加愿望单</span>');
+      if (!o.available) flags.push('<span class="pc-tag bad">锁区/不可售</span>');
+      if (o.price_missing) flags.push('<span class="pc-tag bad">汇率缺失</span>');
+      var cny = !o.available ? '-' : (o.price_cny === null || o.price_cny === undefined ? '-' : (o.price_minor === 0 ? '免费' : '¥' + Number(o.price_cny).toFixed(2)));
+      return '<tr><td><span class="dot" style="background:' + accountColor(o.account_label) + '"></span> ' + esc(o.account_label) + '</td><td>' + esc((o.country || '').toUpperCase() || '-') + '</td><td>' + esc(o.local_price || '-') + '</td><td>' + cny + '</td><td>' + (flags.join(' ') || '-') + '</td></tr>';
+    }).join('');
+    var actions = game.actions.map(function (a) {
+      return '<div class="act-badge ' + (a.action === 'add' ? 'add' : 'remove') + '" style="display:block;padding:6px 10px;margin-bottom:6px">' + (a.action === 'add' ? '＋ 待添加' : '－ 待移除') + ' <b>' + esc(a.account_label) + '</b> — ' + esc(a.reason) + '</div>';
+    }).join('');
+    var notes = (game.notes && game.notes.length) ? '<h3 class="section-label">说明</h3><div class="muted small" style="line-height:1.9">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">' + esc(game.name) + ' <span class="muted small">AppID ' + game.appid + '</span></h3><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      gameImg(game.appid, 'capsule_big', game.name, 'detail-hero') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+      '<span class="chip green">最低价 ' + (game.min_price_cny !== null && game.min_price_cny !== undefined ? '¥' + Number(game.min_price_cny).toFixed(2) : '-') + '</span>' +
+      '<span class="chip blue">目标账号：' + esc((game.target_accounts || []).join('、') || '-') + '</span>' +
+      '<span class="chip">已在愿望单：' + esc((game.in_wishlist_accounts || []).join('、') || '-') + '</span>' +
+      '</div>' +
+      '<h3 class="section-label">各区价格</h3>' +
+      '<table class="table offers-table"><thead><tr><th>账号</th><th>地区</th><th>本地价格</th><th>折合 CNY</th><th>标记</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="muted">暂无报价</td></tr>') + '</tbody></table>' +
+      '<h3 class="section-label">调度计划</h3>' +
+      (actions || '<div class="muted">当前无需增删（已满足比价规则）</div>') + notes +
+      '</div>' +
+      '<div class="modal-foot"><a class="btn ghost" href="https://store.steampowered.com/app/' + game.appid + '/" target="_blank" rel="noopener">打开 Steam 商店页 ↗</a><button class="btn" data-close>关闭</button></div>'
+    );
+  }
+
+  /* ------------------------------------------------------------ 游戏库 */
+  function libCardHtml(game) {
+    var cls, text;
+    if (game.has_direct) {
+      cls = 'src-direct';
+      text = '直接拥有 · ' + game.direct_accounts.map(function (d) { return d.label; }).join('、');
+      if (game.family_accounts.length) text += '（另 ' + game.family_accounts.length + ' 人家庭共享）';
+    } else {
+      cls = 'src-family';
+      var owners = game.owner_labels.join('、') || game.external_owners.join('、') || '其他家庭成员';
+      text = '家庭共享 · 来源 ' + owners;
+    }
+    return '<div class="lib-card" data-appid="' + game.appid + '">' +
+      '<div class="lib-cover">' + gameImg(game.appid, 'library', game.name) +
+      '<div class="cover-title">' + esc(game.name) + '</div>' +
+      '<div class="lib-hover"><div class="play-icon">▶</div><div class="hint">查看来源 / 启动</div></div>' +
+      '</div>' +
+      '<div class="lib-meta"><span class="lib-src-line ' + cls + '"><span class="dot"></span>' + esc(text) + '</span></div>' +
+      '</div>';
+  }
+
+  function renderLibraryGrid() {
+    var data = state.data.library;
+    var f = state.filters.library;
+    var keyword = f.q.trim().toLowerCase();
+    var games = data.games.filter(function (g) {
+      if (f.account && g.viewer_labels.indexOf(f.account) < 0) return false;
+      if (f.mode === 'direct' && !g.has_direct) return false;
+      if (f.mode === 'family' && !g.is_family_only) return false;
+      if (!keyword) return true;
+      if (g.name.toLowerCase().indexOf(keyword) >= 0) return true;
+      if ((g.name_en || '').toLowerCase().indexOf(keyword) >= 0) return true;
+      if (String(g.appid) === keyword) return true;
+      if (g.owner_labels.some(function (l) { return l.toLowerCase().indexOf(keyword) >= 0; })) return true;
+      return g.viewer_labels.some(function (l) { return l.toLowerCase().indexOf(keyword) >= 0; });
+    });
+    if (f.sort === 'appid') games.sort(function (a, b) { return a.appid - b.appid; });
+    else games.sort(function (a, b) { return a.name.localeCompare(b.name, 'zh-CN'); });
+    var count = document.getElementById('libCount');
+    if (count) count.textContent = '显示 ' + games.length + ' / ' + data.games.length + ' 款';
+    var grid = document.getElementById('libGrid');
+    if (!grid) return;
+    if (!games.length) {
+      grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><h3>' + (data.games.length ? '没有符合条件的游戏' : '游戏库还没有数据') + '</h3><p>' + (data.games.length ? '调整搜索或筛选条件。' : '点右上角“扫描游戏库”抓取各账号直接拥有的游戏与 Steam 家庭组共享游戏（并补全中文名）。') + '</p>' + (data.games.length ? '' : '<button class="btn primary" id="libEmptyScan">扫描游戏库</button>') + '</div>';
+      var btn = document.getElementById('libEmptyScan');
+      if (btn) btn.onclick = function () { runJob('/api/jobs/library-scan', {}, '扫描游戏库'); };
+      return;
+    }
+    grid.innerHTML = games.map(libCardHtml).join('');
+    $$('#libGrid .lib-card').forEach(function (card) {
+      card.addEventListener('click', function () {
+        var appid = Number(card.dataset.appid);
+        var game = data.games.find(function (x) { return x.appid === appid; });
+        if (game) openLibraryDetail(game);
+      });
+    });
+  }
+
+  function renderLibrary() {
+    var data = state.data.library;
+    var f = state.filters.library;
+    document.getElementById('topActions').innerHTML = '<button class="btn primary" id="libScan">扫描游戏库</button><button class="btn ghost" id="libRefresh">刷新</button>';
+    document.getElementById('libScan').onclick = function () { runJob('/api/jobs/library-scan', {}, '扫描游戏库'); };
+    document.getElementById('libRefresh').onclick = function () { loadPage('library'); };
+
+    var accountOptions = '<option value="">全部账号</option>' + data.accounts.map(function (a) {
+      return '<option value="' + esc(a.label) + '"' + (f.account === a.label ? ' selected' : '') + '>' + esc(a.label) + '（直接 ' + a.direct_count + ' / 家庭 ' + a.family_count + '）</option>';
+    }).join('');
+    var statChips = data.accounts.map(function (a) {
+      return '<span class="chip dim">' + esc(a.label) + '：直接 ' + a.direct_count + ' / 家庭 ' + a.family_count + '</span>';
+    }).join('');
+
+    document.getElementById('page').innerHTML =
+      '<div class="card" style="padding:14px 18px;margin-bottom:14px">' +
+      '<div class="wl-summary">' +
+      '<span class="chip blue">共 ' + data.stats.total + ' 款游戏</span>' +
+      '<span class="chip green">直接拥有 ' + data.stats.direct_games + '</span>' +
+      '<span class="chip yellow">仅家庭共享 ' + data.stats.family_only_games + '</span>' +
+      '<span class="chip dim">更新于 ' + esc(data.generated_at || '') + '</span>' +
+      '</div>' +
+      '<div class="wl-summary" style="margin-bottom:0">' + (statChips || '<span class="muted small">还没有启用账号</span>') + '</div>' +
+      '</div>' +
+      '<div class="lib-toolbar">' +
+      '<input class="input" type="search" id="libSearch" placeholder="搜索游戏名 / 英文名 / AppID / 账号…" value="' + esc(f.q) + '">' +
+      '<select class="select" id="libAccount">' + accountOptions + '</select>' +
+      '<div class="seg" id="libMode">' +
+      '<button data-mode="all" class="' + (f.mode === 'all' ? 'active' : '') + '">全部</button>' +
+      '<button data-mode="direct" class="' + (f.mode === 'direct' ? 'active' : '') + '">直接拥有</button>' +
+      '<button data-mode="family" class="' + (f.mode === 'family' ? 'active' : '') + '">仅家庭共享</button>' +
+      '</div>' +
+      '<select class="select" id="libSort"><option value="name"' + (f.sort === 'name' ? ' selected' : '') + '>按名称</option><option value="appid"' + (f.sort === 'appid' ? ' selected' : '') + '>按 AppID</option></select>' +
+      '<span class="muted small" id="libCount"></span>' +
+      '</div>' +
+      '<div class="lib-grid" id="libGrid"></div>';
+
+    document.getElementById('pageSub').textContent = '共 ' + data.stats.total + ' 款 · 直接拥有 ' + data.stats.direct_games + ' · 仅家庭共享 ' + data.stats.family_only_games;
+    document.getElementById('libSearch').addEventListener('input', function (e) { f.q = e.target.value; renderLibraryGrid(); });
+    document.getElementById('libAccount').addEventListener('change', function (e) { f.account = e.target.value; renderLibraryGrid(); });
+    document.getElementById('libSort').addEventListener('change', function (e) { f.sort = e.target.value; renderLibraryGrid(); });
+    $$('#libMode button').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        f.mode = btn.dataset.mode;
+        $$('#libMode button').forEach(function (b) { b.classList.toggle('active', b === btn); });
+        renderLibraryGrid();
+      });
+    });
+    renderLibraryGrid();
+  }
+
+  function openLibraryDetail(game) {
+    var direct = game.direct_accounts.map(function (d) {
+      return '<span class="chip green">' + esc(d.label) + '（' + esc(d.source_text) + '）</span>';
+    }).join('') || '<span class="muted">无（仅家庭库可见）</span>';
+    var familyRows = game.family_accounts.map(function (f) {
+      return '<div class="launch-row"><span class="dot" style="background:' + accountColor(f.label) + '"></span><span class="who">' + esc(f.label) + '</span><span class="origin">可见此游戏 · 来源：' + esc(f.owner_text || '其他家庭成员') + ' · ' + esc(f.source_text) + '</span></div>';
+    }).join('');
+    var candidates = game.launch_candidates.map(function (c) {
+      return '<div class="launch-row">' +
+        '<span class="dot" style="background:' + accountColor(c.label) + '"></span><span class="who">' + esc(c.label) + '</span><span class="origin">' + esc(c.origin) + '</span>' +
+        '<button class="btn primary small" data-launch="' + esc(c.label) + '">' + (c.is_family ? '家庭库启动' : '启动游戏') + '</button>' +
+        '</div>';
+    }).join('');
+    var warning = game.is_family_only
+      ? '<div class="launch-warning">该游戏来自家庭库共享（实际拥有者：' + esc(game.owner_labels.join('、') || game.external_owners.join('、') || '其他家庭成员') + '）。启动由 Steam 按实际共享授权校验；同一时间通常只能有一个账号游玩该共享库。本程序会按归属规则从家庭库可见账号中启动。</div>'
+      : '';
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">' + esc(game.name) + ' <span class="muted small">AppID ' + game.appid + '</span></h3><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      gameImg(game.appid, 'library_hero', game.name, 'detail-hero') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<span class="chip ' + (game.has_direct ? 'green' : 'yellow') + '">' + (game.has_direct ? '直接拥有' : '仅家庭库共享') + '</span>' +
+      '<span class="chip blue">可启动账号：' + esc(game.launch_candidates.map(function (c) { return c.label; }).join('、')) + '</span>' +
+      (game.name_en ? '<span class="chip dim">' + esc(game.name_en) + '</span>' : '') +
+      '</div>' +
+      '<h3 class="section-label">来源账号</h3>' +
+      '<div class="launch-row" style="flex-direction:column;align-items:flex-start;gap:8px"><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><span class="muted small">直接拥有：</span>' + direct + '</div>' + (familyRows || '') + '</div>' +
+      '<h3 class="section-label">点击启动（对应账号）</h3>' +
+      '<div class="launch-list">' + (candidates || '<div class="muted">没有可用启动账号</div>') + '</div>' +
+      warning +
+      '<div class="muted small" style="margin-top:12px;line-height:1.8">启动依赖客户端已保存该账号的登录令牌（首次需手动登录并勾选“记住我”）。如当前 Steam 登录的不是目标账号，程序会先关闭 Steam、改写登录配置并重启客户端（失败自动回滚）；启动过程可能需要约 10–60 秒。</div>' +
+      '</div>' +
+      '<div class="modal-foot"><a class="btn ghost" href="https://store.steampowered.com/app/' + game.appid + '/" target="_blank" rel="noopener">Steam 商店页 ↗</a><button class="btn" data-close>关闭</button></div>'
+    );
+    $$('#modalRoot [data-launch]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var label = btn.dataset.launch;
+        var candidate = game.launch_candidates.find(function (c) { return c.label === label; });
+        confirmDialog({
+          title: '启动游戏',
+          message: '使用账号 <b>' + esc(label) + '</b> 启动 <b>' + esc(game.name) + '</b>（AppID ' + game.appid + '）？<br><span class="muted">' + esc(candidate ? candidate.origin : '') + '；如当前 Steam 登录的不是该账号，程序会先关闭 Steam、备份并改写登录配置后重新启动客户端，失败会自动回滚。启动期间请勿操作 Steam。</span>',
+          confirmText: '启动游戏'
+        }).then(function (ok) {
+          if (!ok) return;
+          closeModal(true);
+          runJob('/api/jobs/launch', { appid: game.appid, account: label }, '启动游戏');
+        });
+      });
+    });
+  }
+
+  /* ------------------------------------------------------------ Steam 商店（嵌入真实商店页 + 右侧比价/愿望单） */
+  var STORE_HOME_URL = 'https://store.steampowered.com/?l=schinese';
+
+  function normalizeStoreTarget(raw) {
+    var t = String(raw || '').trim();
+    if (!t) return STORE_HOME_URL;
+    if (/^\d+$/.test(t)) return 'https://store.steampowered.com/app/' + t + '/?l=schinese';
+    if (/^https?:\/\//i.test(t)) return t;
+    if (/^store\.steampowered\.com\//i.test(t)) return 'https://' + t;
+    var m = t.match(/steam(?:powered)?\.com\/app\/(\d+)/i);
+    if (m) return 'https://store.steampowered.com/app/' + m[1] + '/?l=schinese';
+    return 'https://store.steampowered.com/search/?term=' + encodeURIComponent(t) + '&l=schinese';
+  }
+
+  function extractAppId(url) {
+    var m = String(url || '').match(/\/app\/(\d+)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function prettyStoreUrl(url) {
+    try { return decodeURI(String(url || '')); } catch (err) { return String(url || ''); }
+  }
+
+  function updateStoreHistoryButtons() {
+    var back = document.getElementById('storeBack');
+    var fwd = document.getElementById('storeForward');
+    if (back) back.disabled = state.store.histIndex <= 0;
+    if (fwd) fwd.disabled = state.store.histIndex >= state.store.history.length - 1;
+  }
+
+  function ensureStoreGateway() {
+    if (state.store.gatewayOrigin) return Promise.resolve(state.store.gatewayOrigin);
+    return api('/api/store/gateway').then(function (info) {
+      if (!info || !info.origin) throw new Error('商店网关地址无效');
+      state.store.gatewayOrigin = String(info.origin).replace(/\/+$/, '');
+      return state.store.gatewayOrigin;
+    });
+  }
+
+  function gatewayUrlOf(realUrl) {
+    var parsed = new URL(realUrl);
+    return state.store.gatewayOrigin + parsed.pathname + parsed.search + parsed.hash;
+  }
+
+  function applyStoreUrl(realUrl, title, opts) {
+    opts = opts || {};
+    if (!realUrl || realUrl.indexOf('https://store.steampowered.com/') !== 0) return;
+    var urlChanged = realUrl !== state.store.url;
+    state.store.url = realUrl;
+    if (title) state.store.pageTitle = title;
+    var addr = document.getElementById('storeAddress');
+    if (addr && document.activeElement !== addr) addr.value = prettyStoreUrl(realUrl);
+    var openTab = document.getElementById('storeOpenTab');
+    if (openTab) openTab.href = realUrl;
+    if (urlChanged && opts.recordHistory !== false) {
+      if (state.store.history[state.store.histIndex] !== realUrl) {
+        state.store.history = state.store.history.slice(0, state.store.histIndex + 1);
+        state.store.history.push(realUrl);
+        state.store.histIndex = state.store.history.length - 1;
+      }
+    }
+    var appid = extractAppId(realUrl);
+    if (appid) {
+      if (appid !== state.store.appid) {
+        state.store.appid = appid;
+        loadCompare(appid);
+      }
+    } else if (state.store.appid !== null) {
+      state.store.appid = null;
+      state.store.compare = null;
+      renderComparePanel();
+    }
+    updateStoreHistoryButtons();
+  }
+
+  function onStoreFrameLoad() {
+    var loading = document.getElementById('storeLoading');
+    if (loading) loading.classList.add('hidden');
+  }
+
+  function onStoreMessage(event) {
+    if (!state.store.gatewayOrigin || event.origin !== state.store.gatewayOrigin) return;
+    var data = event.data;
+    if (!data || data.type !== 'steam-store' || typeof data.url !== 'string') return;
+    applyStoreUrl(data.url, data.title || '');
+  }
+
+  function openStoreUrl(raw, opts) {
+    opts = opts || {};
+    var url = normalizeStoreTarget(raw);
+    var host = '';
+    try { host = new URL(url).hostname.toLowerCase(); } catch (err) { host = ''; }
+    if (host !== 'store.steampowered.com') {
+      toast('这里只支持打开 store.steampowered.com 的商店页面', 'warn');
+      return;
+    }
+    var gateway = state.store.gatewayOrigin;
+    if (!gateway) {
+      toast('商店网关尚未就绪，请稍后重试', 'warn');
+      return;
+    }
+    if (opts.push !== false) {
+      state.store.history = state.store.history.slice(0, state.store.histIndex + 1);
+      if (state.store.history[state.store.histIndex] !== url) {
+        state.store.history.push(url);
+        state.store.histIndex = state.store.history.length - 1;
+      }
+    }
+    state.store.url = url;
+    state.store.pageTitle = '';
+    var addr = document.getElementById('storeAddress');
+    if (addr) addr.value = prettyStoreUrl(url);
+    var openTab = document.getElementById('storeOpenTab');
+    if (openTab) openTab.href = url;
+    var loading = document.getElementById('storeLoading');
+    if (loading) loading.classList.remove('hidden');
+    var frame = document.getElementById('storeFrame');
+    if (!frame) return;
+    frame.src = gatewayUrlOf(url);
+    var appid = extractAppId(url);
+    if (appid) {
+      if (state.store.appid !== appid) {
+        state.store.appid = appid;
+        loadCompare(appid);
+      }
+    } else if (state.store.appid !== null) {
+      state.store.appid = null;
+      state.store.compare = null;
+      renderComparePanel();
+    }
+    updateStoreHistoryButtons();
+  }
+
+  async function renderStore() {
+    document.getElementById('topActions').innerHTML = '';
+    document.getElementById('pageSub').textContent = '真实 Steam 商店页（免登录浏览）· 右侧自动显示比价与愿望单';
+    try {
+      await ensureStoreGateway();
+    } catch (err) {
+      document.getElementById('page').innerHTML = '<div class="empty"><h3>Steam 商店网关未就绪</h3><p>' + esc(err.message) + '</p></div>';
+      return;
+    }
+    if (!state.store.history || !state.store.history.length) {
+      state.store.history = [state.store.url || STORE_HOME_URL];
+      state.store.histIndex = 0;
+    }
+    document.getElementById('page').innerHTML =
+      '<div class="store-shell">' +
+      '<section class="store-main">' +
+      '<div class="store-browser">' +
+      '<button class="sbtn" id="storeBack" title="后退">‹</button>' +
+      '<button class="sbtn" id="storeForward" title="前进">›</button>' +
+      '<button class="sbtn" id="storeHomeBtn" title="Steam 商店首页">⌂</button>' +
+      '<input class="input store-addr" id="storeAddress" spellcheck="false" autocomplete="off" placeholder="输入游戏名 / AppID / Steam 商店链接后回车，例如：星露谷、5660540" value="">' +
+      '<button class="btn primary small" id="storeGo">打开</button>' +
+      '<a class="btn ghost small" id="storeOpenTab" href="https://store.steampowered.com/" target="_blank" rel="noopener" title="在浏览器新标签页打开当前页面">新标签 ↗</a>' +
+      '</div>' +
+      '<div class="store-frame-wrap">' +
+      '<iframe id="storeFrame" class="store-frame" title="Steam 商店" src="about:blank"></iframe>' +
+      '<div class="store-loading" id="storeLoading"><span class="spinner"></span><span>正在载入 Steam 商店页面…</span></div>' +
+      '</div>' +
+      '</section>' +
+      '<aside class="store-side">' +
+      '<div class="side-card cmp-card"><div class="side-head"><span>比价 &amp; 愿望单</span><span class="side-sub">自动识别当前游戏</span></div><div id="cmpBody"></div></div>' +
+      '<div class="side-card"><div class="side-head"><span>我的愿望单</span></div><div id="wlSideBody"><div class="side-muted">加载中…</div></div></div>' +
+      '</aside>' +
+      '</div>';
+    var frame = document.getElementById('storeFrame');
+    frame.addEventListener('load', onStoreFrameLoad);
+    var addr = document.getElementById('storeAddress');
+    addr.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); openStoreUrl(addr.value); }
+    });
+    document.getElementById('storeGo').onclick = function () { openStoreUrl(addr.value); };
+    document.getElementById('storeHomeBtn').onclick = function () { openStoreUrl(STORE_HOME_URL); };
+    document.getElementById('storeBack').onclick = function () {
+      if (state.store.histIndex > 0) {
+        state.store.histIndex -= 1;
+        openStoreUrl(state.store.history[state.store.histIndex], { push: false });
+      }
+    };
+    document.getElementById('storeForward').onclick = function () {
+      if (state.store.histIndex < state.store.history.length - 1) {
+        state.store.histIndex += 1;
+        openStoreUrl(state.store.history[state.store.histIndex], { push: false });
+      }
+    };
+    var initialTarget = state.store.url || STORE_HOME_URL;
+    // 重置 appid，让 openStoreUrl 统一触发一次 loadCompare（否则深链进入时 appid 已提前写入会漏加载比价）
+    state.store.appid = null;
+    state.store.compare = null;
+    openStoreUrl(initialTarget, { push: false });
+    if (!extractAppId(initialTarget)) renderComparePanel();
+    loadWishlistSide();
+  }
+
+  async function loadWishlistSide() {
+    var box = document.getElementById('wlSideBody');
+    if (!box) return;
+    try {
+      var home = await api('/api/home');
+      state.data.home = home;
+      updateNavCountsFromData();
+      box = document.getElementById('wlSideBody');
+      if (!box) return;
+      box.innerHTML =
+        '<div class="wl-side-stats">' +
+        '<div><b>' + home.wishlist.total + '</b><span>款游戏</span></div>' +
+        '<div class="ok"><b>' + home.wishlist.adds + '</b><span>待添加</span></div>' +
+        '<div class="warn"><b>' + home.wishlist.removes + '</b><span>待移除</span></div>' +
+        '</div>' +
+        '<div class="side-muted">' + (home.wishlist.last_scanned ? '上次扫描：' + esc(home.wishlist.last_scanned) : '尚未扫描愿望单') + '</div>' +
+        '<button class="btn ghost small side-btn" id="wlSideGo">打开愿望单汇总 →</button>';
+      var go = document.getElementById('wlSideGo');
+      if (go) go.onclick = function () { location.hash = 'wishlist'; };
+    } catch (err) {
+      box.innerHTML = '<div class="side-muted">加载失败：' + esc(err.message) + '</div>';
+    }
+  }
+
+  function refreshStoreSide() {
+    if (state.store.appid) loadCompare(state.store.appid);
+    else renderComparePanel();
+    loadWishlistSide();
+  }
+
+  async function loadCompare(appid) {
+    state.store.compareLoading = true;
+    state.store.compareRefreshing = false;
+    state.store.compareError = '';
+    state.store.compare = null;
+    renderComparePanel();
+    try {
+      var data = await api('/api/store/compare?appid=' + appid);
+      if (state.store.appid !== appid) return;
+      state.store.compare = data;
+      state.store.compareLoading = false;
+      renderComparePanel();
+    } catch (err) {
+      if (state.store.appid !== appid) return;
+      state.store.compareLoading = false;
+      state.store.compareError = err.message;
+      renderComparePanel();
+    }
+  }
+
+  async function refreshCompare(appid) {
+    state.store.compareRefreshing = true;
+    state.store.compareLoading = true;
+    state.store.compareError = '';
+    renderComparePanel();
+    try {
+      var data = await api('/api/store/compare', { method: 'POST', body: { appid: appid, refresh: true } });
+      if (state.store.appid !== appid) return;
+      state.store.compare = data;
+      state.store.compareRefreshing = false;
+      state.store.compareLoading = false;
+      renderComparePanel();
+      if (data.errors && data.errors.length) toast(data.errors[0], 'warn');
+      else toast('已更新各区价格', 'success');
+    } catch (err) {
+      if (state.store.appid !== appid) return;
+      state.store.compareRefreshing = false;
+      state.store.compareLoading = false;
+      state.store.compareError = err.message;
+      renderComparePanel();
+      toast(err.message, 'error');
+    }
+  }
+
+  function renderComparePanel() {
+    var box = document.getElementById('cmpBody');
+    if (!box) return;
+    var st = state.store;
+    if (!st.appid) {
+      box.innerHTML = '<div class="cmp-empty">' +
+        '<div class="cmp-empty-title">浏览商店时自动比价</div>' +
+        '<div class="side-muted">在左侧打开任意 Steam 游戏页面，这里会自动显示该游戏在各账号钱包地区的价格、最低价与目标低价区账号，并可一键把游戏加入这些账号的 Steam 愿望单。</div>' +
+        '<div class="side-muted">也可以在上方地址栏输入：中文名 / 英文名 / AppID（如 5660540）/ 商店链接。</div>' +
+        '</div>';
+      return;
+    }
+    if (st.compareLoading) {
+      box.innerHTML = '<div class="cmp-loading"><span class="spinner"></span><span>' +
+        (st.compareRefreshing ? '正在查询各账号地区的实时价格（约 10~30 秒）…' : '正在读取各账号价格…') + '</span></div>';
+      return;
+    }
+    if (st.compareError) {
+      box.innerHTML = '<div class="cmp-error">' + esc(st.compareError) + '</div>' +
+        '<button class="btn small" id="cmpRetry">重试</button>';
+      var retry = document.getElementById('cmpRetry');
+      if (retry) retry.onclick = function () { loadCompare(st.appid); };
+      return;
+    }
+    var d = st.compare;
+    if (!d) { box.innerHTML = ''; return; }
+    var displayName = (d.name && d.name.indexOf('App ') !== 0) ? d.name : (st.pageTitle || d.name);
+    var canAdd = d.has_quotes && d.min_price_cny !== null;
+    var html = '<div class="cmp-cover">' + gameImg(d.appid, 'capsule_big', displayName) + '</div>' +
+      '<div class="cmp-title">' + esc(displayName) + '</div>' +
+      '<div class="cmp-meta">AppID ' + d.appid + ' · 容差 ¥' + Number(d.tolerance_cny).toFixed(2) +
+      (d.quoted_at ? ' · 报价更新 ' + esc(String(d.quoted_at).slice(5, 16)) : '') + '</div>';
+    if (!d.has_quotes) {
+      html += '<div class="cmp-note">还没有查询过这款游戏在各区的价格，点下方“查询各区价格”即可获取并自动比价。</div>';
+    } else if (d.min_price_cny === null) {
+      html += '<div class="cmp-note warn">所有账号地区均无可用报价（可能尚未发售、全区锁区或暂不可购买），暂时无法加入愿望单比价。</div>';
+    } else {
+      html += '<div class="cmp-lowest">' +
+        '<div><span class="lbl">各区最低价</span><b>¥' + Number(d.min_price_cny).toFixed(2) + '</b></div>' +
+        '<div class="cmp-targets"><span class="lbl">目标低价区账号</span><span>' + esc((d.target_accounts || []).join('、') || '-') + '</span></div>' +
+        '</div>';
+    }
+    if (d.offers && d.offers.length) {
+      html += '<div class="cmp-offers">';
+      d.offers.forEach(function (o) {
+        var cls = 'cmp-offer';
+        if (o.is_lowest) cls += ' lowest';
+        if (!o.available || o.price_missing) cls += ' off';
+        if (o.in_wishlist) cls += ' inwl';
+        var price;
+        if (!o.available) price = '<span class="cmp-off">锁区/不可售</span>';
+        else if (o.price_missing) price = '<span class="cmp-off">汇率缺失</span>';
+        else if (o.price_minor === 0) price = '<span class="cmp-local">免费</span>';
+        else price = '<span class="cmp-local">' + esc(o.local_price || '-') + '</span><span class="cmp-cny">≈ ¥' + (o.price_cny !== null && o.price_cny !== undefined ? Number(o.price_cny).toFixed(2) : '-') + '</span>';
+        var marks = '';
+        if (o.is_lowest) marks += '<span class="mk low">最低</span>';
+        if (o.is_target) marks += '<span class="mk tgt">目标</span>';
+        if (o.in_wishlist) marks += '<span class="mk wl">已加</span>';
+        html += '<div class="' + cls + '"><span class="dot" style="background:' + accountColor(o.account_label) + '"></span>' +
+          '<span class="cmp-acc">' + esc(o.account_label) + '<i>' + esc((o.country || '').toUpperCase() || '-') + '</i></span>' +
+          '<span class="cmp-prices">' + price + '</span><span class="cmp-marks">' + marks + '</span></div>';
+      });
+      html += '</div>';
+    }
+    if (d.in_wishlist_accounts && d.in_wishlist_accounts.length) {
+      html += '<div class="cmp-wl-line">当前在愿望单：<b>' + esc(d.in_wishlist_accounts.join('、')) + '</b></div>';
+    }
+    if (d.missing_accounts && d.missing_accounts.length && !d.refreshed) {
+      html += '<div class="side-muted">尚未查询报价的账号：' + esc(d.missing_accounts.map(function (a) { return a.label; }).join('、')) + '</div>';
+    }
+    html += '<div class="cmp-actions">' +
+      '<button class="btn primary" id="cmpAddBtn"' + (canAdd ? '' : ' disabled') + '>加入愿望单（自动低价区）</button>' +
+      '<button class="btn ghost small" id="cmpRefreshBtn">' + (d.has_quotes ? '刷新各区价格' : '查询各区价格') + '</button>' +
+      '</div>';
+    box.innerHTML = html;
+    var addBtn = document.getElementById('cmpAddBtn');
+    if (addBtn) addBtn.onclick = function () { addStoreGame(d.appid, displayName); };
+    var refBtn = document.getElementById('cmpRefreshBtn');
+    if (refBtn) refBtn.onclick = function () { refreshCompare(d.appid); };
+  }
+
+  function addStoreGame(appid, name) {
+    var tolerance = (state.data.config && state.data.config.wishlist)
+      ? Number(state.data.config.wishlist.price_tolerance_cny).toFixed(2) : '1.00';
+    confirmDialog({
+      title: '加入愿望单（自动选择低价区）',
+      message: '将查询 <b>' + esc(name) + '</b>（AppID ' + appid + '）在各账号钱包地区的价格，并把游戏加入<b>最低价账号</b>（差价在容差 ¥' + tolerance + ' 以内的账号）的 Steam 愿望单。<br><span class="muted">该操作会真正调用 Steam 愿望单写接口；执行时日志会先列出各区价格与目标账号。</span>',
+      confirmText: '查询价格并加入'
+    }).then(function (ok) {
+      if (!ok) return;
+      runJob('/api/jobs/wishlist-add', { appid: appid, name: state.store.pageTitle || name }, '加入愿望单（AppID ' + appid + '）');
+    });
+  }
+
+  /* ------------------------------------------------------------ 账号 */
+  function renderAccounts() {
+    var data = state.data.accounts;
+    document.getElementById('topActions').innerHTML =
+      '<button class="btn primary" id="accAdd">添加账号</button>' +
+      '<button class="btn" id="accLogin">扫码登录</button>' +
+      '<button class="btn ghost" id="accRefresh">刷新</button>';
+    document.getElementById('accAdd').onclick = openAddAccountModal;
+    document.getElementById('accLogin').onclick = function () { openLoginModal(null); };
+    document.getElementById('accRefresh').onclick = function () { loadPage('accounts'); };
+    document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号';
+
+    if (!data.accounts.length) {
+      document.getElementById('page').innerHTML =
+        '<div class="empty"><h3>还没有 Steam 账号</h3><p>先点“添加账号”填写别名、SteamID64、钱包地区与货币；<br>添加后点“扫码登录”保存商店 Cookie（愿望单增删、家庭组共享游戏都需要它）。</p><button class="btn primary" id="accEmptyAdd">添加账号</button></div>';
+      document.getElementById('accEmptyAdd').onclick = openAddAccountModal;
+      return;
+    }
+    var rows = data.accounts.map(function (a) {
+      var loginBtn = '<button class="btn small" data-login="' + esc(a.label) + '">扫码登录</button>';
+      var toggleBtn = '<button class="btn ghost small" data-toggle="' + esc(a.label) + '" data-enabled="' + (a.enabled ? '1' : '0') + '">' + (a.enabled ? '停用' : '启用') + '</button>';
+      var delBtn = '<button class="btn danger small" data-del="' + esc(a.label) + '">移除</button>';
+      var guardChip = a.guard_enabled
+        ? '<span class="chip yellow">Guard ' + (a.has_shared_secret ? '· 已配自动令牌' : '· 需手动验证') + '</span>'
+        : '<span class="chip dim">未启用 Guard</span>';
+      var cookieChip = a.has_cookie ? '<span class="chip green">商店 Cookie 已配置</span>' : '<span class="chip red">缺少商店 Cookie</span>';
+      var errChip = a.secret_error ? '<span class="chip red" title="' + esc(a.secret_error) + '">凭据解密失败</span>' : '';
+      return '<div class="acc-row ' + (a.enabled ? '' : 'disabled') + '">' +
+        '<div class="acc-avatar" style="background:' + accountColor(a.label) + '">' + esc(a.label.slice(0, 1).toUpperCase()) + '</div>' +
+        '<div><div class="acc-name">' + esc(a.label) + (a.enabled ? '' : ' <span class="chip dim">已停用</span>') + ' ' + guardChip + ' ' + cookieChip + ' ' + errChip + '</div>' +
+        '<div class="acc-ids">SteamID64 ' + esc(a.steam_id64) + ' · 登录名 ' + esc(a.account_name || '-') + ' · 钱包 ' + esc((a.country || '').toUpperCase() || '未设置地区') + ' / ' + esc(a.currency || '-') + ' · ' + (a.has_api_key ? '已配 Web API Key' : '未配 Web API Key') + '</div>' +
+        '<div class="acc-stats"><span>愿望单 <b>' + a.wishlist_count + '</b></span><span>直接拥有 <b>' + a.direct_count + '</b></span><span>家庭库可见 <b>' + a.family_count + '</b></span><span class="muted">' + esc(a.created_at || '') + '</span></div></div>' +
+        '<div class="acc-actions">' + loginBtn + toggleBtn + delBtn + '</div>' +
+        '</div>';
+    }).join('');
+    document.getElementById('page').innerHTML = '<div class="acc-list">' + rows + '</div>';
+
+    $$('[data-login]').forEach(function (btn) {
+      btn.addEventListener('click', function () { openLoginModal([btn.dataset.login]); });
+    });
+    $$('[data-toggle]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var enabled = btn.dataset.enabled !== '1';
+        api('/api/accounts/' + encodeURIComponent(btn.dataset.toggle) + '/enabled', { method: 'POST', body: { enabled: enabled } }).then(function () {
+          toast('已' + (enabled ? '启用' : '停用') + '账号 [' + btn.dataset.toggle + ']', 'success');
+          loadPage('accounts', { silent: true });
+        }).catch(function (err) { toast(err.message, 'error'); });
+      });
+    });
+    $$('[data-del]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var label = btn.dataset.del;
+        confirmDialog({
+          title: '移除账号',
+          message: '确定移除账号 <b>' + esc(label) + '</b> 吗？<br><span class="muted">会同时删除该账号保存的 Cookie/密钥、愿望单与游戏库缓存（Steam 上的愿望单改动不会被撤销，审计日志保留）。</span>',
+          confirmText: '移除账号',
+          danger: true,
+          requireYes: true
+        }).then(function (ok) {
+          if (!ok) return;
+          api('/api/accounts/' + encodeURIComponent(label), { method: 'DELETE' }).then(function () {
+            toast('已移除账号 [' + label + ']', 'success');
+            loadPage('accounts', { silent: true });
+          }).catch(function (err) { toast(err.message, 'error'); });
+        });
+      });
+    });
+  }
+
+  function openAddAccountModal() {
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">添加 Steam 账号</h3><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      '<div class="field-row">' +
+      '<div class="field"><label>账号别名 *（唯一，如 main）</label><input class="input" id="accLabel" placeholder="main"></div>' +
+      '<div class="field"><label>SteamID64 *（17 位数字，7656 开头）</label><input class="input" id="accSid" placeholder="76561198000000000"></div>' +
+      '</div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label>Steam 客户端登录名（切换账号用，可留空）</label><input class="input" id="accName" placeholder="与 loginusers.vdf 的 AccountName 一致"></div>' +
+      '<div class="field"><label>钱包地区 *（决定在哪个区比价，如 cn / tr / kz / ua / ru）</label><input class="input" id="accCountry" placeholder="cn"></div>' +
+      '</div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label>钱包货币 *（如 CNY / USD / RUB / KZT）</label><input class="input" id="accCurrency" placeholder="CNY"></div>' +
+      '<div class="field"><label>Steam Web API Key（扫描直接拥有游戏用，可留空）</label><input class="input" id="accKey" placeholder="32 位十六进制"></div>' +
+      '</div>' +
+      '<div class="field"><label>Steam Guard shared_secret（可选，填了切换账号可自动生成 5 位令牌）</label><input class="input" id="accSecret" placeholder="base64 或十六进制"></div>' +
+      '<div class="field"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="accGuard" style="accent-color:#66c0f4"> 该账号启用了 Steam Guard（未填 shared_secret 时切换需在 Steam 窗口手动验证）</label></div>' +
+      '<div class="muted small" style="line-height:1.8">添加后到账号列表点“扫码登录”保存商店 Cookie：愿望单增删、Steam 家庭组共享游戏都依赖它。</div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="accSubmit">添加账号</button></div>',
+      { wide: false }
+    );
+    document.getElementById('accSubmit').onclick = function () {
+      var body = {
+        label: document.getElementById('accLabel').value.trim(),
+        steam_id: document.getElementById('accSid').value.trim(),
+        account_name: document.getElementById('accName').value.trim(),
+        country: document.getElementById('accCountry').value.trim(),
+        currency: document.getElementById('accCurrency').value.trim(),
+        web_api_key: document.getElementById('accKey').value.trim(),
+        shared_secret: document.getElementById('accSecret').value.trim(),
+        guard: document.getElementById('accGuard').checked
+      };
+      api('/api/accounts', { method: 'POST', body: body }).then(function (res) {
+        closeModal(true);
+        toast('已添加账号 [' + res.account.label + ']', 'success');
+        (res.warnings || []).forEach(function (w) { toast(w, 'info'); });
+        loadPage('accounts');
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+  }
+
+  /* ------------------------------------------------------------ 扫码登录 */
+  function stopLoginPoll() {
+    if (state.loginPoll) { clearInterval(state.loginPoll); state.loginPoll = null; }
+  }
+
+  function openLoginModal(preselected) {
+    api('/api/login/status').then(function (st) {
+      if (st.active) { showLoginQr(st); }
+      else { showLoginSelect(preselected || []); }
+    }).catch(function (err) { toast(err.message, 'error'); });
+  }
+
+  function showLoginSelect(preselected) {
+    var accounts = (state.data.accounts && state.data.accounts.accounts) || [];
+    var rows = accounts.filter(function (a) { return a.enabled || preselected.indexOf(a.label) >= 0; }).map(function (a) {
+      var checked = preselected.length ? preselected.indexOf(a.label) >= 0 : !a.has_cookie;
+      return '<label class="login-check"><input type="checkbox" value="' + esc(a.label) + '"' + (checked ? ' checked' : '') + '><span class="dot" style="background:' + accountColor(a.label) + '"></span><b>' + esc(a.label) + '</b><span class="muted small">' + (a.has_cookie ? '已有商店 Cookie（勾选可重新授权）' : '尚未配置商店 Cookie') + '</span></label>';
+    }).join('');
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">扫码登录商店（保存商店 Cookie）</h3><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      '<div class="muted small" style="line-height:1.9;margin-bottom:10px">勾选要授权的账号，点“开始扫码登录”后会出现二维码：打开手机 Steam App → Steam 令牌 → 扫一扫，用<b>对应账号</b>确认登录。一个账号扫完后程序自动切到下一个。家庭组共享游戏与愿望单增删都依赖这个商店会话（约 1 天有效，过期需重新扫码）。</div>' +
+      '<div class="login-check-list" id="loginChecks">' + (rows || '<div class="muted">没有可登录的账号，请先添加账号。</div>') + '</div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="loginStartBtn">开始扫码登录</button></div>'
+    );
+    document.getElementById('loginStartBtn').onclick = function () {
+      var labels = $$('#loginChecks input:checked').map(function (i) { return i.value; });
+      api('/api/login/start', { method: 'POST', body: labels.length ? { labels: labels } : {} }).then(function (st) {
+        showLoginQr(st);
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+  }
+
+  function renderLoginStatus(st) {
+    var list = document.getElementById('loginList');
+    if (!list) return;
+    var STATUS = { pending: '排队中', active: '等待扫码', done: '已完成', failed: '失败' };
+    list.innerHTML = (st.items || []).map(function (it) {
+      var cls = it.status === 'done' ? 'success' : (it.status === 'failed' ? 'failed' : 'running');
+      return '<div class="login-item"><span class="job-status ' + cls + '">' + (STATUS[it.status] || it.status) + '</span><span class="name">' + esc(it.label) + '</span><span class="msg">' + esc(it.message || '') + '</span></div>';
+    }).join('') || '<div class="muted">没有待授权账号</div>';
+    var badge = document.getElementById('loginBadge');
+    if (badge) {
+      badge.className = 'job-status ' + (st.active ? 'running' : (st.done ? 'success' : 'failed'));
+      badge.textContent = st.active ? '等待扫码' : (st.done ? '已完成' : '等待中');
+    }
+    var frame = document.getElementById('qrFrame');
+    if (frame) {
+      if (st.active && st.generation > 0) {
+        if (frame.dataset.gen !== String(st.generation)) {
+          frame.dataset.gen = String(st.generation);
+          frame.innerHTML = '<img src="/api/login/qr.svg?g=' + st.generation + '" alt="Steam 登录二维码">';
+        }
+      } else if (!st.active) {
+        frame.dataset.gen = '';
+        frame.innerHTML = '<div class="qr-placeholder">' + (st.done ? '扫码流程已结束' : '正在准备二维码…') + '</div>';
+      }
+    }
+    var tip = document.getElementById('loginTip');
+    if (tip) {
+      tip.innerHTML = (st.active && st.active_label)
+        ? '当前账号：<b>' + esc(st.active_label) + '</b><br>打开手机 Steam 令牌 → 扫一扫 → 扫描二维码并确认登录。'
+        : (st.done ? '本次扫码登录已结束，可关闭窗口。' : '正在准备二维码…');
+    }
+  }
+
+  function startLoginPoll() {
+    stopLoginPoll();
+    state.loginPoll = setInterval(function () {
+      api('/api/login/status').then(function (st) {
+        state.loginStatus = st;
+        if (document.getElementById('loginList')) renderLoginStatus(st);
+        if (!st.active && st.done) {
+          stopLoginPoll();
+          if (st.saved && st.saved.length) toast('已保存商店 Cookie：' + st.saved.join('、'), 'success');
+          else if ((st.items || []).some(function (i) { return i.status === 'failed'; })) toast('部分账号未完成授权，可重新点击“扫码登录”重试', 'warn');
+          if (state.page === 'accounts') loadPage('accounts', { silent: true });
+        }
+      }).catch(function () { /* 忽略瞬时错误 */ });
+    }, 1500);
+  }
+
+  function showLoginQr(st) {
+    state.loginStatus = st;
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">扫码登录商店</h3><span class="job-status running" id="loginBadge">等待扫码</span><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body"><div class="login-layout">' +
+      '<div><div class="qr-frame" id="qrFrame"><div class="qr-placeholder">正在生成二维码…</div></div><div class="login-tip" id="loginTip"></div></div>' +
+      '<div><div class="field" style="margin-bottom:10px"><label>待授权账号</label><div class="login-list" id="loginList"></div></div>' +
+      '<div class="muted small" style="line-height:1.8">二维码约 3 分钟有效，过期会自动刷新。关闭弹窗不会中断登录：可回到“账号”页再次点击“扫码登录”查看进度。</div></div>' +
+      '</div></div>' +
+      '<div class="modal-foot"><button class="btn ghost" id="loginStopBtn">停止登录</button><button class="btn primary" data-close>完成 / 关闭</button></div>',
+      { wide: true }
+    );
+    renderLoginStatus(st);
+    document.getElementById('loginStopBtn').onclick = function () {
+      api('/api/login/stop', { method: 'POST', body: {} }).then(function (r) {
+        state.loginStatus = r;
+        renderLoginStatus(r);
+        toast('已停止扫码登录', 'info');
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+    startLoginPoll();
+  }
+
+  /* ------------------------------------------------------------ 汇率 */
+  function renderRates() {
+    var data = state.data.rates;
+    document.getElementById('topActions').innerHTML = '<button class="btn primary" id="rateRefresh">立即刷新汇率</button><button class="btn ghost" id="rateReload">刷新</button>';
+    document.getElementById('rateRefresh').onclick = function () { runJob('/api/jobs/rates-refresh', {}, '刷新汇率'); };
+    document.getElementById('rateReload').onclick = function () { loadPage('rates'); };
+    document.getElementById('pageSub').textContent = '基准 ' + data.base + ' · 今日 ' + data.today;
+    var rows = data.rows.map(function (r) {
+      return '<tr><td><b>' + esc(r.currency) + '</b>' + (r.is_base ? ' <span class="chip blue">基准</span>' : '') + '</td><td class="mono">' + Number(r.rate).toFixed(6) + '</td><td>' + esc(r.source_text) + '</td><td class="mono">' + esc(r.rate_date) + '</td><td>' + (r.is_base ? '<span class="chip blue">基准货币</span>' : (r.stale ? '<span class="chip yellow">历史缓存</span>' : '<span class="chip green">今日生效</span>')) + '</td></tr>';
+    }).join('');
+    document.getElementById('page').innerHTML =
+      '<div class="card" style="margin-bottom:14px"><div class="muted small" style="line-height:1.9">基准货币 <b>' + esc(data.base) + '</b>。每天首次同步会自动联网获取今日汇率并复用当日缓存；“立即刷新汇率”会强制联网刷新所有账号货币的汇率，并按新汇率重算历史报价（不修改 Steam）。</div></div>' +
+      '<div class="card">' + (data.rows.length
+        ? '<table class="table"><thead><tr><th>货币</th><th>1 单位货币 = ? ' + esc(data.base) + '</th><th>来源</th><th>汇率日期</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table>'
+        : '<div class="empty"><h3>还没有汇率数据</h3><p>点右上角“立即刷新汇率”联网获取，或先扫描愿望单自动获取。</p></div>') + '</div>';
+  }
+
+  /* ------------------------------------------------------------ 设置 */
+  function renderSettings() {
+    var d = state.data.config;
+    document.getElementById('topActions').innerHTML = '<button class="btn ghost" id="cfgReload">刷新</button>';
+    document.getElementById('cfgReload').onclick = function () { loadPage('settings'); };
+    document.getElementById('pageSub').textContent = 'v' + d.version;
+    document.getElementById('page').innerHTML =
+      '<div class="settings-grid">' +
+      '<div class="card"><div class="card-title">常用设置</div>' +
+      '<div class="field"><label>HTTP 代理（http.proxy）</label><input class="input" id="cfgProxy" value="' + esc(d.http.proxy || '') + '" placeholder="例如 http://127.0.0.1:7890；留空则直连或读环境变量"><div class="hint">程序（httpx）不读取 Windows 系统代理；开了代理软件时请填写其 HTTP 端口。Steam 接口、商店搜索与图片下载都会使用这里。</div></div>' +
+      '<div class="field"><label>愿望单比价容差（wishlist.price_tolerance_cny，元）</label><input class="input" id="cfgTol" type="number" step="0.01" min="0" value="' + Number(d.wishlist.price_tolerance_cny).toFixed(2) + '"><div class="hint">报价与最低价之差不超过此值的账号视为“目标账号”，会被加入/保留在愿望单；默认 1.00（含等号）。</div></div>' +
+      '<div class="field"><label>Steam 安装目录（steam.install_path，可留空自动探测）</label><input class="input" id="cfgSteam" value="' + esc(d.steam.install_path || '') + '" placeholder="例如 E:/Steam"></div>' +
+      '<div><button class="btn primary" id="cfgSave">保存设置</button></div>' +
+      '</div>' +
+      '<div class="card"><div class="card-title">程序信息</div><div class="kv">' +
+      '<div class="k">版本</div><div class="v">v' + esc(d.version) + '</div>' +
+      '<div class="k">配置文件</div><div class="v mono">' + esc(d.config_path) + '</div>' +
+      '<div class="k">数据目录</div><div class="v mono">' + esc(d.data_dir) + '</div>' +
+      '<div class="k">请求限速</div><div class="v">' + d.http.min_delay_seconds + '–' + d.http.max_delay_seconds + ' 秒/请求，失败重试 ' + d.http.max_retries + ' 次</div>' +
+      '<div class="k">语言</div><div class="v">' + esc(d.steam_api.language) + '</div>' +
+      '<div class="k">登录超时</div><div class="v">等待登录 ' + d.steam.login_timeout_seconds + ' 秒（关闭等待 ' + d.steam.shutdown_timeout_seconds + ' 秒）</div>' +
+      '</div></div></div>';
+    document.getElementById('cfgSave').onclick = function () {
+      var tolerance = parseFloat(document.getElementById('cfgTol').value);
+      api('/api/config', {
+        method: 'POST',
+        body: {
+          proxy: document.getElementById('cfgProxy').value.trim(),
+          tolerance_cny: isNaN(tolerance) ? null : tolerance,
+          install_path: document.getElementById('cfgSteam').value.trim()
+        }
+      }).then(function (res) {
+        toast('设置已保存' + (res.saved && res.saved.length ? '：' + res.saved.join('、') : ''), 'success');
+        state.data.config = res.config;
+        renderSettings();
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+  }
+
+  /* ------------------------------------------------------------ 启动 */
+  function init() {
+    $$('#nav .nav-item').forEach(function (item) {
+      item.addEventListener('click', function (event) {
+        event.preventDefault();
+        var page = item.dataset.page;
+        if (location.hash === '#' + page) loadPage(page);
+        else location.hash = page;
+      });
+    });
+    window.addEventListener('message', onStoreMessage);
+    window.addEventListener('hashchange', function () {
+      var parsed = parseHash();
+      var page = PAGE_TITLES[parsed.page] ? parsed.page : 'home';
+      var wantedStore = page === 'store' && !!(parsed.params.get('appid') || parsed.params.get('u') || parsed.params.get('url'));
+      applyHashTarget(page, parsed.params);
+      if (wantedStore) {
+        if (document.getElementById('storeFrame') && state.page === 'store') {
+          openStoreUrl(state.store.url);
+          return;
+        }
+        loadPage('store');
+        return;
+      }
+      if (page !== state.page || !state.data[page]) loadPage(page);
+    });
+    api('/api/health').then(function (info) {
+      document.getElementById('versionLabel').textContent = 'v' + info.version + ' · 本地可视化界面';
+      document.getElementById('sideStatus').textContent = '服务运行中 · 仅本机可访问';
+    }).catch(function () {
+      document.getElementById('sideStatus').textContent = '无法连接本地服务';
+    });
+    var parsedInit = parseHash();
+    var initial = PAGE_TITLES[parsedInit.page] ? parsedInit.page : 'home';
+    applyHashTarget(initial, parsedInit.params);
+    state.page = initial;
+    loadPage(initial);
+  }
+
+  function parseHash() {
+    var raw = (location.hash || '#home').replace(/^#/, '') || 'home';
+    var parts = raw.split('?');
+    return { page: parts[0] || 'home', params: new URLSearchParams(parts[1] || '') };
+  }
+
+  function applyHashTarget(page, params) {
+    if (page !== 'store') return;
+    var u = params.get('u') || params.get('url');
+    var appid = params.get('appid');
+    if (u) state.store.url = u;
+    else if (appid) state.store.url = 'https://store.steampowered.com/app/' + String(appid).replace(/\D/g, '') + '/?l=schinese';
+    if (state.store.url) state.store.appid = extractAppId(state.store.url);
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
