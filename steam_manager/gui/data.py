@@ -20,16 +20,18 @@ BASE_STORE = "https://store.steampowered.com"
 IMAGE_TYPES = ("header", "capsule", "capsule_big", "library", "library_hero", "logo")
 
 RATE_SOURCE_TEXT: Dict[str, str] = {
-    "exchangerate_api": "第三方市场汇率",
+    "exchangerate_api": "第三方市场汇率（ExchangeRate-API）",
     "steam_store": "Steam 区域定价反推（仅降级）",
     "stale_cache": "历史缓存",
     "identity": "基准货币",
 }
 
-SUPPORTED_BASE_CURRENCIES = (
-    "CNY", "USD", "EUR", "GBP", "JPY", "KRW", "HKD", "TWD", "RUB", "TRY",
-    "BRL", "AUD", "CAD", "SGD", "INR", "MYR", "THB", "IDR", "PHP", "VND",
-    "MXN", "PLN", "SEK", "NOK", "CHF", "ZAR", "AED", "NZD", "CZK", "HUF",
+SUPPORTED_BASE_CURRENCIES = ("CNY", "HKD", "TWD", "USD", "EUR", "GBP", "JPY", "CAD")
+
+RATE_SOURCE_NOTE = (
+    "汇率来源：默认使用第三方国际外汇市场接口 ExchangeRate-API（https://open.er-api.com，"
+    "按所选基准货币获取最新市场中间价），该汇率为外汇市场参考价，不是 Steam 官方结算汇率；"
+    "接口不可用时降级为 Steam 区域定价反推或历史缓存，并在汇率表中标注。"
 )
 
 
@@ -102,6 +104,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
             wishlist_names[item.appid] = item.name
     members = ctx.repos.wishlist.wishlist_accounts_by_appid()
     owned = service.owned_appids()
+    protected_ids = service.protected_dlc_ids(owned)
     owned_by_appid: Dict[int, List[str]] = {}
     for game in ctx.repos.library.list_games():
         if game.account_id in labels and not game.is_family_shared:
@@ -180,7 +183,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
                 "notes": list(decision.notes),
                 "has_actions": bool(actions),
                 "is_owned": appid in owned,
-                "is_unowned_dlc": service.is_protected_dlc(appid, owned),
+                "is_unowned_dlc": appid in protected_ids,
                 "owned_by": sorted(set(owned_by_appid.get(appid, []))),
                 "base_price_text": format_base_price(symbol, min_price),
             }
@@ -441,6 +444,8 @@ def build_rates(ctx: AppContext) -> Dict[str, Any]:
         "base": base,
         "base_symbol": base_symbol(ctx),
         "supported": list(SUPPORTED_BASE_CURRENCIES),
+        "source_note": RATE_SOURCE_NOTE,
+        "source_url": f"https://open.er-api.com/v6/latest/{base}",
         "today": today,
         "rows": rows,
         "has_any": bool(rows),
@@ -693,6 +698,7 @@ def build_store_compare(
     ]
     offers_raw = [service._offer(labels[q.account_id], q) for q in quotes_all]
     owned = service.owned_appids()
+    protected_ids = service.protected_dlc_ids(owned)
     decision = plan_app_decision(
         appid=appid,
         game_name=name or None,
@@ -700,11 +706,20 @@ def build_store_compare(
         current_wishlist_account_ids=members,
         tolerance_cny=service.tolerance_cny,
         owned_appids=owned,
-        protected_dlc=service.is_protected_dlc(appid, owned),
+        protected_dlc=appid in protected_ids,
         currency_symbol=base_symbol(ctx),
     )
     min_price = decision.min_price_cny if decision else None
     target_ids = set(decision.target_account_ids) if decision else set()
+    usable_prices = [o.price_cny for o in offers_raw if o.usable and o.price_cny is not None]
+    lowest_price = round(min(usable_prices), 2) if usable_prices else None
+    owned_by = sorted(
+        {
+            labels[g.account_id]
+            for g in ctx.repos.library.list_games()
+            if g.appid == appid and g.account_id in labels and not g.is_family_shared
+        }
+    )
 
     offers: List[Dict[str, Any]] = []
     for offer in sorted(offers_raw, key=lambda o: (o.account_label.lower(), o.account_id)):
@@ -728,9 +743,9 @@ def build_store_compare(
                 "price_missing": bool(offer.available and offer.price_cny is None),
                 "is_lowest": bool(
                     usable
-                    and min_price is not None
+                    and lowest_price is not None
                     and offer.price_cny is not None
-                    and abs(offer.price_cny - min_price) < 0.005
+                    and abs(offer.price_cny - lowest_price) < 0.005
                 ),
                 "is_target": offer.account_id in target_ids,
                 "in_wishlist": offer.account_id in members,
@@ -747,8 +762,10 @@ def build_store_compare(
         "base": base_currency(ctx),
         "base_symbol": base_symbol(ctx),
         "is_owned": appid in owned,
-        "is_unowned_dlc": service.is_protected_dlc(appid, owned),
-        "owned_price_text": format_base_price(base_symbol(ctx), min_price),
+        "is_unowned_dlc": appid in protected_ids,
+        "owned_by": owned_by,
+        "lowest_price_cny": lowest_price,
+        "owned_price_text": format_base_price(base_symbol(ctx), lowest_price),
         "images": image_urls(appid),
         "store_url": f"{BASE_STORE}/app/{appid}/",
         "tolerance_cny": service.tolerance_cny,

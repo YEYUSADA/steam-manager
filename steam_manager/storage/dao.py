@@ -676,6 +676,20 @@ class AppMetaDAO:
                 (int(appid), str(app_type or ""), fullgame_appid, json.dumps(dlc_list), ts),
             )
 
+    def children_of(self, parent_appids: Iterable[int]) -> set:
+        """返回父游戏在给定集合内的所有子内容 AppID（DLC / 原声带等）。"""
+        parents = {int(x) for x in parent_appids}
+        if not parents:
+            return set()
+        rows = self.db.conn.execute(
+            "SELECT appid, fullgame_appid FROM app_meta WHERE fullgame_appid IS NOT NULL"
+        ).fetchall()
+        result = set()
+        for row in rows:
+            if int(row["fullgame_appid"]) in parents:
+                result.add(int(row["appid"]))
+        return result
+
     def dlc_fullgame_map(self) -> Dict[int, int]:
         """返回 ``{dlc_appid: 基础游戏 appid}``（来自缓存的 DLC 归属）。"""
         result: Dict[int, int] = {}

@@ -20,8 +20,9 @@ from steam_manager.storage.db import Database  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _offline_app_meta(monkeypatch: pytest.MonkeyPatch) -> None:
-    """默认离线返回 AppMeta，避免愿望单同步测试触发真实 Steam DLC 元数据请求。"""
+    """默认离线返回 AppMeta/空元数据，避免愿望单同步测试触发真实 Steam DLC 元数据请求。"""
     monkeypatch.setattr(StoreApi, "get_app_meta", lambda self, appid: AppMeta(int(appid)))
+    monkeypatch.setattr(StoreApi, "get_items_meta", lambda self, appids, **kw: {})
 
 
 @pytest.fixture()

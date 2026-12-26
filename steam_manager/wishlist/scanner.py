@@ -63,7 +63,11 @@ class WishlistScanner:
 
     # ------------------------------------------------------------------ 扫描
     def scan_accounts(
-        self, accounts: Sequence[Account], *, cancel_check: Optional[Callable[[], None]] = None
+        self,
+        accounts: Sequence[Account],
+        *,
+        cancel_check: Optional[Callable[[], None]] = None,
+        on_progress: Optional[Callable[[int, int, str], None]] = None,
     ) -> ScanSummary:
         """扫描一批账号的愿望单与报价。
 
@@ -74,13 +78,18 @@ class WishlistScanner:
         currencies = {a.wallet_currency for a in accounts if a.wallet_currency}
         self.rates.refresh_daily(currencies)
 
-        for account in accounts:
+        total = len(accounts)
+        for index, account in enumerate(accounts, start=1):
             if cancel_check:
                 cancel_check()
+            if on_progress:
+                on_progress(index - 1, total, f"扫描账号 [{account.label}] 的愿望单与各区报价（{index}/{total}）…")
             if not account.country_code:
                 reason = "未配置钱包地区（wallet_country），跳过该账号"
                 summary.skipped.append((account.label, reason))
                 self._warn(f"[{account.label}] {reason}")
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 跳过：未配置钱包地区")
                 continue
             try:
                 entries = self.store_api.get_wishlist(account.steam_id64)
@@ -88,11 +97,15 @@ class WishlistScanner:
                 reason = f"愿望单私密，公开接口无法扫描：{exc}"
                 summary.skipped.append((account.label, reason))
                 self._warn(f"[{account.label}] {reason}")
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 跳过：愿望单私密")
                 continue
             except SteamError as exc:
                 reason = f"获取愿望单失败，跳过该账号（不改动本地数据）：{exc}"
                 summary.skipped.append((account.label, reason))
                 self._warn(f"[{account.label}] {reason}")
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 跳过：获取愿望单失败")
                 continue
 
             if not entries:
@@ -100,6 +113,8 @@ class WishlistScanner:
                 self.repos.wishlist.replace_wishlist(account.id, [])
                 summary.scanned.append(account.label)
                 summary.item_counts[account.label] = 0
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 愿望单为空")
                 continue
 
             appids = [entry.appid for entry in entries]
@@ -111,6 +126,8 @@ class WishlistScanner:
                 reason = f"获取地区报价失败，跳过该账号（不改动本地数据）：{exc}"
                 summary.skipped.append((account.label, reason))
                 self._warn(f"[{account.label}] {reason}")
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 跳过：获取地区报价失败")
                 continue
 
             ts = now_iso()
@@ -136,6 +153,8 @@ class WishlistScanner:
             self.repos.wishlist.upsert_quotes(quotes)
             summary.scanned.append(account.label)
             summary.item_counts[account.label] = len(items)
+            if on_progress:
+                on_progress(index, total, f"[{account.label}] 完成：愿望单 {len(items)} 条，报价 {len(items)} 条")
 
         return summary
 
@@ -146,6 +165,7 @@ class WishlistScanner:
         appids: Sequence[int],
         *,
         cancel_check: Optional[Callable[[], None]] = None,
+        on_progress: Optional[Callable[[int, int, str], None]] = None,
     ) -> int:
         """为“愿望单里没有该游戏”的账号补充探测报价（用于发现更便宜地区）。
 
@@ -168,9 +188,12 @@ class WishlistScanner:
         }
         ts = now_iso()
         written = 0
-        for account in accounts:
+        total = len(accounts)
+        for index, account in enumerate(accounts, start=1):
             if cancel_check:
                 cancel_check()
+            if on_progress:
+                on_progress(index - 1, total, f"补探测 [{account.label}] 的缺失地区报价（{index}/{total}）…")
             country = account.country_code
             if not country:
                 continue
@@ -186,6 +209,8 @@ class WishlistScanner:
                 )
             except SteamError as exc:
                 self._warn(f"[{account.label}] 补充探测报价失败（不影响已扫描数据）：{exc}")
+                if on_progress:
+                    on_progress(index, total, f"[{account.label}] 补探测失败")
                 continue
             quotes = [
                 self._build_quote(account, appid, prices.get(appid), source="probe", ts=ts)
@@ -194,6 +219,8 @@ class WishlistScanner:
             self.repos.wishlist.upsert_quotes(quotes)
             written += len(quotes)
             logger.info("[%s] 补充探测完成：写入 %d 条报价", account.label, len(quotes))
+            if on_progress:
+                on_progress(index, total, f"[{account.label}] 补探测写入 {len(quotes)} 条报价")
         return written
 
     # ------------------------------------------------------------------ 报价构造

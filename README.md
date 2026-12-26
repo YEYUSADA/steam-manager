@@ -8,16 +8,26 @@
 
 > 仅支持 **Windows**（账号切换依赖注册表与 Steam 客户端）与 **Python 3.9+**。所有 Steam Web 请求统一经过随机 1–2 秒限速 + 指数退避重试装饰器。
 
+### v0.6.1 更新要点
+
+- **已拥有游戏比价说明**：商店页面对已直接拥有的游戏（如《幻兽帕鲁》AppID 1623730）明确提示“你已直接拥有该游戏，无需加入愿望单”，不再误报“所有账号地区均无可用报价”；仍展示各区参考价格与最低参考价，按钮禁用为“已拥有该游戏”
+- **愿望单同步卡死修复**：移除逐个查询全部已拥有游戏 DLC 元数据的做法，改为仅对愿望单候选 AppID 批量调用 `IStoreBrowseService/GetItems`（每批 120 个，个位数次请求），并补充账号级/阶段级实时进度日志与百分比，不再卡在 5%
+- **任务队列计数器修复**：`GET /api/jobs` 返回 `summary` 统计，队列页“执行中/排队中/已完成/失败/已终止”计数恢复实时变化
+- **基准货币精简**：可选基准货币限定为 CNY / HKD / TWD / USD / EUR / GBP / JPY / CAD（默认 CNY）；汇率页明确说明第三方市场汇率来源 ExchangeRate-API（open.er-api.com）及接口地址
+- **界面文字精简**：设置页“程序信息”移除语言行；账号页副标题仅保留“共 N 个账号”
+- **cmd 后台日志精简并确认落盘**：日志同时输出到 cmd 与 `~/.steam-manager/logs/gui-YYYY-MM-DD.log`；HTTP 访问/轮询日志降为 DEBUG 不再刷屏，仅保留带时间戳的任务与操作日志
+
 ### v0.6.0 更新要点
+
 
 - **cmd 后台详细日志**：`steam-manager gui` 启动时向控制台与 `logs/gui-YYYY-MM-DD.log` 输出带时间戳的操作与任务日志；浏览器主动断开（WinError 10053）不再打印异常堆栈。
 - **统一任务队列**：所有任务统一入队，可查看进度、实时日志、终止排队/运行中任务，弹窗随时可关闭；首页“最近任务”升级为任务队列概览并新增独立「任务队列」页。
 - **图片解析增强**：针对地区受限/成人游戏（如 AppID 4327690）在 CN 下无 assets 的问题，自动回退 US/english 上下文并携带年龄确认 Cookie，补充多 CDN 兜底与 `?refresh=1` 强制刷新。
-- **已拥有游戏愿望单清理**：任一账号直接拥有的游戏自动从所有愿望单移除且不再添加；对应游戏未实际拥有的 DLC 通过 `appdetails` DLC 目录识别并保留。
+- **已拥有游戏愿望单清理**：任一账号直接拥有的游戏自动从所有愿望单移除且不再添加；对应游戏未实际拥有的 DLC 通过商店元数据（DLC/父游戏关系）识别并保留。
 - **未下载游戏确认**：启动游戏时若检测到本地未安装（`appmanifest_<appid>.acf` 缺失），在切换到对应账号后于任务队列询问是否下载，确认后发送 `steam://install/<appid>`。
 - **商店页自动比价**：进入任意 Steam 游戏页即自动检索各账号钱包地区价格（10 分钟短期缓存避免重复请求），无需手动点“查询各区价格”。
 - **统一登录与失败复位**：账号页仅保留「账号密码登录」「扫码登录」「刷新」，两种登录方式可互通切换；登录失败自动清理错误缓存并回到空的可用登录页；自动创建 Web API Key 需用户自行填写 API 域名。
-- **可选基准货币**：默认 CNY，可在设置页或汇率页切换为 USD/EUR/JPY 等 30 种货币，所有价格、容差与汇率按基准货币联动重算。
+- **可选基准货币**：默认 CNY，可在设置页或汇率页切换为 HKD / TWD / USD / EUR / GBP / JPY / CAD 等 8 种货币，所有价格、容差与汇率按基准货币联动重算。
 - **Steam Web UI 控制台重构**：顶部全局导航 + 左侧快捷操作栏 + 卡片式 Dashboard，优化愿望单、游戏库、商店侧栏、账号、任务队列与设置布局。
 
 ---
@@ -569,7 +579,7 @@ packaging/
 ```
 
 - 重新构建：`.venv\Scripts\python.exe -m pip install pyinstaller` → `packaging\build_exe.cmd` → `.venv\Scripts\python.exe -X utf8 packaging\assemble_dist.py`（`build_exe.cmd` 已通过 `--add-data "steam_manager\gui\static;steam_manager\gui\static"` 把前端静态文件（含 `favicon.svg` / `favicon.ico`）打进包内，并用 `--icon` 把 `packaging\app.ico` 写入 exe 图标；旧目录正被占用时可用 `--distpath` 构建到别处并通过环境变量 `STEAM_MANAGER_DIST_DIR` 告诉 `assemble_dist.py`）。
-- 产物：`dist/steam-manager/`（exe + `_internal` + 使用说明 + `开始使用.cmd` + `命令行菜单.cmd` + `config.example.yaml` + 完整 README）、`dist/steam-manager-v0.6.0-win64.zip`、`dist/steam-manager-v0.6.0-source.zip`（不含本地数据、报告、虚拟环境）。
+- 产物：`dist/steam-manager/`（exe + `_internal` + 使用说明 + `开始使用.cmd` + `命令行菜单.cmd` + `config.example.yaml` + 完整 README）、`dist/steam-manager-v0.6.1-win64.zip`、`dist/steam-manager-v0.6.1-source.zip`（不含本地数据、报告、虚拟环境）。
 - 中文 Windows 控制台默认 GBK，打包后的 exe 默认会以 gbk 编码 stdout 导致 rich 输出 `✓`/`•` 时抛 `UnicodeEncodeError`。入口 `main()` 的 `_ensure_utf8_stdio()` 会把 stdout/stderr 重配为 UTF-8（`errors="replace"`）并把控制台代码页切到 65001；`开始使用.cmd`/`命令行菜单.cmd` 保持纯 ASCII，界面显示全部由 Python 实现（`gui` 的静态页 / `menu` 的参数编辑），避免批处理文件在 GBK 控制台下解析中文出错。
 - 菜单位于 `steam_manager/cli/menu.py`，各菜单项通过子进程调用本程序的对应子命令；`tests/test_cli_menu.py` 用注入的 `input_fn`/`run_fn` 覆盖了添加账号参数拼装、真正增删的 YES 确认、预览/报告/登录/搜索及 EOF 退出。
 - 分发目录是干净的用户态：账号、Cookie、vault.key、数据库都在用户目录 `~/.steam-manager/`（可用环境变量 `STEAM_MANAGER_HOME` 重定向），不会进入压缩包。
@@ -580,7 +590,7 @@ packaging/
 
 - **限速重试装饰器**：`steam_manager/steam_api/ratelimit.py::with_retry`。可用于普通函数与方法（读取 `self.retry_policy` 或全局默认策略）；首次尝试前随机延迟 `[min_delay, max_delay]`，仅对 `SteamTransientError` / `httpx` 网络异常重试，第 n 次重试前等待 `min(backoff_base * 2^(n-1) + jitter, max_backoff)`。`HttpJsonClient` 的 `get_json/post_json/post_form` 全部被该装饰器包裹，并将 HTTP 状态映射为领域异常（429/408/5xx → 可重试；401/403 → `SteamAuthError`；非 JSON 响应 → 可重试）。
 - **比价器为纯函数**：`wishlist/comparator.py` 不访问数据库/网络，全部金额转换为“分”做整数比较，边界（差价恰好 1.00、并列最低、锁区、汇率缺失、缺少报价、负容差）均有单测覆盖。
-- **测试**：`tests/` 共 241 个用例，覆盖限速重试、HTTP 客户端、Steam 接口解析与回退（含批量报价缺币种/新锁区字段、wishlistdata 不可用记忆）、汇率反推/降级/按日缓存与地区→货币推断、`rates refresh/show` 命令、VDF 读写与转义、loginusers 备份回滚与轮转（含新版 `AutoLogin` 格式读写/多标记按 `timestamp` 决胜/混合格式切换）、`config.vdf` 的 `AlwaysShowUserChooser` 关闭（单值替换/备份/已为 0 或缺失时不动/写入失败中止并回滚）、Steam Guard TOTP（与独立参考实现对照，兼容 base64 与十六进制密钥）、Fernet 加密与 Cookie 解析、Steam 家庭组接口（`access_token` 提取、成员/非成员/鉴权失败/解析异常）、家庭库三阶段（阶段 C 过滤 `exclude_reason`/排除黑名单/自动发现同组关系/失败保留旧记录、阶段 A 推算不覆盖高优先级来源）、中文名补全与分批、中文别名搜索与同名游戏展示、管理员权限检测与 UAC 提权重入（`RUNASADMIN` 标志、更高权限 Steam 进程、用户取消/系统错误/子进程退出码透传、CLI 重入参数与失败提示、WinError 740 快速失败）、归属判定、启动器完整切换/回滚/Guard 不阻塞/注册表与登录标记不一致触发切换、愿望单端到端同步（dry-run、真实执行、认证失败、汇率缺失、汇率更新后缓存报价重算）、Steam 扫码登录协议（Begin/Poll/Finalize、settoken 表单落地与父域 Cookie 优先收集）与授权页编排、CLI 冒烟与 search/launch 交互（家庭库提示、多候选选择、`--account` 校验、模糊名选择）、交互菜单（`steam-manager menu` 的 14 项参数拼装、YES 确认、EOF 退出）、**账号密码 + 令牌登录与自动绑定**（RSA PKCS#1 v1.5 加密、BeginAuthSessionViaCredentials、x-eresult 错误码映射、手机令牌/邮箱码/确认轮询、商店与社区域 Cookie 落地、钱包与 Web API Key 提取/自动注册、从 `loginusers.vdf` 匹配客户端登录名、CLI 与 GUI 接口及脱敏）与 Windows 控制台 UTF-8 初始化；**可视化界面后端**覆盖静态页与健康检查（含新品牌名、favicon 与 exe 图标文件校验）、愿望单汇总（中文名/各区本地价与 CNY/最低价与目标账号/计划增删/图片地址）、游戏库汇总（来源账号/家庭库拥有者/启动候选优先级）、账号凭据状态脱敏、汇率与配置读写校验、账号添加/启停/删除、商店搜索别名扩展与本地化名、后台任务（愿望单扫描 dry-run、执行增删、商店加入愿望单自动写入最低价账号并跳过已存在、锁区失败提示、从愿望单移除、启动游戏直接/家庭库/越权拒绝/UAC 提权、汇率刷新重算）、任务并发互斥（409）与日志保留、扫码登录状态校验；**图片解析与商店嵌入**覆盖动态 assets 映射/旧 CDN 优先/磁盘缓存/appdetails 兜底/非图片响应拒绝/缺失记忆、商店 URL 与中转 URL 白名单（非法 token 拒绝）、HTML 改写（base、路由改写为中转本地绝对地址、中转补丁、绝对地址嵌入脚本、去 CSP，保留已有 base 时不重复注入）、Cookie 属性清洗、**独立端口商店网关**（按真实路径 `/app/<id>/` 代理、Cookie 转发、不回传拦截嵌入头、Set-Cookie、POST 表单转发、网关错误页、网关本地提供嵌入脚本且包含 postMessage 通知、`/api/store/gateway` 返回网关地址、旧 token 路由已移除）、**接口中转**（GET/POST 转发与 `x-eresult` / `x-error_message` 响应头回传、请求头透传、域名白名单）与 `StoreProxy.relay` 响应头提取、商店比价接口（缓存读取与实时刷新入库）。已在 Python 3.9.6 与 3.13.14 下全部通过。
+- **测试**：`tests/` 共 243 个用例，覆盖限速重试、HTTP 客户端、Steam 接口解析与回退（含批量报价缺币种/新锁区字段、wishlistdata 不可用记忆）、汇率反推/降级/按日缓存与地区→货币推断、`rates refresh/show` 命令、VDF 读写与转义、loginusers 备份回滚与轮转（含新版 `AutoLogin` 格式读写/多标记按 `timestamp` 决胜/混合格式切换）、`config.vdf` 的 `AlwaysShowUserChooser` 关闭（单值替换/备份/已为 0 或缺失时不动/写入失败中止并回滚）、Steam Guard TOTP（与独立参考实现对照，兼容 base64 与十六进制密钥）、Fernet 加密与 Cookie 解析、Steam 家庭组接口（`access_token` 提取、成员/非成员/鉴权失败/解析异常）、家庭库三阶段（阶段 C 过滤 `exclude_reason`/排除黑名单/自动发现同组关系/失败保留旧记录、阶段 A 推算不覆盖高优先级来源）、中文名补全与分批、中文别名搜索与同名游戏展示、管理员权限检测与 UAC 提权重入（`RUNASADMIN` 标志、更高权限 Steam 进程、用户取消/系统错误/子进程退出码透传、CLI 重入参数与失败提示、WinError 740 快速失败）、归属判定、启动器完整切换/回滚/Guard 不阻塞/注册表与登录标记不一致触发切换、愿望单端到端同步（dry-run、真实执行、认证失败、汇率缺失、汇率更新后缓存报价重算）、Steam 扫码登录协议（Begin/Poll/Finalize、settoken 表单落地与父域 Cookie 优先收集）与授权页编排、CLI 冒烟与 search/launch 交互（家庭库提示、多候选选择、`--account` 校验、模糊名选择）、交互菜单（`steam-manager menu` 的 14 项参数拼装、YES 确认、EOF 退出）、**账号密码 + 令牌登录与自动绑定**（RSA PKCS#1 v1.5 加密、BeginAuthSessionViaCredentials、x-eresult 错误码映射、手机令牌/邮箱码/确认轮询、商店与社区域 Cookie 落地、钱包与 Web API Key 提取/自动注册、从 `loginusers.vdf` 匹配客户端登录名、CLI 与 GUI 接口及脱敏）与 Windows 控制台 UTF-8 初始化；**可视化界面后端**覆盖静态页与健康检查（含新品牌名、favicon 与 exe 图标文件校验）、愿望单汇总（中文名/各区本地价与 CNY/最低价与目标账号/计划增删/图片地址）、游戏库汇总（来源账号/家庭库拥有者/启动候选优先级）、账号凭据状态脱敏、汇率与配置读写校验、账号添加/启停/删除、商店搜索别名扩展与本地化名、后台任务（愿望单扫描 dry-run、执行增删、商店加入愿望单自动写入最低价账号并跳过已存在、锁区失败提示、从愿望单移除、启动游戏直接/家庭库/越权拒绝/UAC 提权、汇率刷新重算）、任务并发互斥（409）与日志保留、扫码登录状态校验；**图片解析与商店嵌入**覆盖动态 assets 映射/旧 CDN 优先/磁盘缓存/appdetails 兜底/非图片响应拒绝/缺失记忆、商店 URL 与中转 URL 白名单（非法 token 拒绝）、HTML 改写（base、路由改写为中转本地绝对地址、中转补丁、绝对地址嵌入脚本、去 CSP，保留已有 base 时不重复注入）、Cookie 属性清洗、**独立端口商店网关**（按真实路径 `/app/<id>/` 代理、Cookie 转发、不回传拦截嵌入头、Set-Cookie、POST 表单转发、网关错误页、网关本地提供嵌入脚本且包含 postMessage 通知、`/api/store/gateway` 返回网关地址、旧 token 路由已移除）、**接口中转**（GET/POST 转发与 `x-eresult` / `x-error_message` 响应头回传、请求头透传、域名白名单）与 `StoreProxy.relay` 响应头提取、商店比价接口（缓存读取与实时刷新入库）。已在 Python 3.9.6 与 3.13.14 下全部通过。
 - **扩展建议**：可增加 `account update` 命令修改地区/登录名（当前需 remove 后重建）；可将愿望单写操作改为官方 `IStoreBrowseService` 之外的浏览器自动化作为兜底；若要多机共享，请把存储层替换为服务端数据库并加锁。
 
 ---

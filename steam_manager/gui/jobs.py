@@ -344,9 +344,24 @@ def job_wishlist_sync(
     )
     if force_rates:
         job.log("已请求强制刷新今日汇率（ignore 今日缓存）")
-    outcome = service.sync(dry_run=dry_run, force_rates=force_rates, cancel_check=job.check_cancel)
+
+    last_progress_text = {"value": ""}
+
+    def on_progress(percent: int, text: str) -> None:
+        job.set_progress(percent, text)
+        # 只记录阶段/账号级进度日志，避免与逐条成功/失败日志重复刷屏
+        if text and text != last_progress_text["value"] and not text.startswith(("添加 [", "移除 [")):
+            last_progress_text["value"] = text
+            job.log(text)
+
+    outcome = service.sync(
+        dry_run=dry_run,
+        force_rates=force_rates,
+        cancel_check=job.check_cancel,
+        on_progress=on_progress,
+    )
     job.check_cancel()
-    job.set_progress(45, "扫描完成，正在生成比价决策")
+    job.set_progress(93, "生成比价决策")
     summary = outcome.scan
     scanned_text = "、".join(
         f"{label}({summary.item_counts.get(label, 0)})" for label in summary.scanned
@@ -360,7 +375,8 @@ def job_wishlist_sync(
     decisions_total = max(1, len(outcome.decisions))
     for index, decision in enumerate(outcome.decisions, start=1):
         job.check_cancel()
-        job.set_progress(45 + int(35 * index / decisions_total), f"比价决策 {index}/{decisions_total}")
+        if index == 1 or index % 20 == 0 or index == decisions_total:
+            job.set_progress(93 + int(3 * index / decisions_total), f"输出比价决策 {index}/{decisions_total}")
         name = decision.game_name or f"App {decision.appid}"
         min_price = f"{symbol}{decision.min_price_cny:.2f}" if decision.min_price_cny is not None else "-"
         targets = "、".join(labels.get(i, f"#{i}") for i in decision.target_account_ids) or "无"
@@ -375,7 +391,7 @@ def job_wishlist_sync(
 
     execution = outcome.execution
     planned = execution.planned if execution else []
-    job.set_progress(85, "等待执行增删" if not dry_run else "即将完成")
+    job.set_progress(96, "等待执行增删" if not dry_run else "即将完成")
     if not planned:
         job.log("无需执行任何增删操作：当前愿望单已满足比价规则，或没有可用报价。", "success")
         return {
@@ -391,7 +407,7 @@ def job_wishlist_sync(
     if dry_run:
         for index, action in enumerate(planned, start=1):
             job.check_cancel()
-            job.set_progress(80 + int(20 * index / max(1, len(planned))), f"生成计划 {index}/{len(planned)}")
+            job.set_progress(96 + int(4 * index / max(1, len(planned))), f"生成计划 {index}/{len(planned)}")
             mark = "+ 添加" if action.action == ACTION_ADD else "- 移除"
             price = f"{symbol}{action.price_cny:.2f}" if action.price_cny is not None else "-"
             job.log(f"计划：{mark} [{action.account_label}] {action.game_name or 'App ' + str(action.appid)}（报价 {price}）")

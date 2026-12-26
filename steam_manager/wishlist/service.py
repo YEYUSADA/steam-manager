@@ -95,6 +95,7 @@ class WishlistService:
         account_labels: Optional[Sequence[str]] = None,
         force_rates: bool = False,
         cancel_check: Optional[Callable[[], None]] = None,
+        on_progress: Optional[Callable[[int, str], None]] = None,
     ) -> SyncOutcome:
         """执行一次完整的同步与调度。
 
@@ -102,6 +103,8 @@ class WishlistService:
             dry_run: True 时只生成计划并展示，不调用增删接口
             account_labels: 仅处理指定 label 的账号（None 表示全部启用账号）
             force_rates: 忽略今日汇率缓存，强制重新抓取
+            cancel_check: 协作式取消检查回调（任务队列终止）
+            on_progress: 进度回调 ``(percent, text)``，用于任务队列实时展示
 
         Returns:
             SyncOutcome。
@@ -109,6 +112,10 @@ class WishlistService:
         Raises:
             ValueError: 指定了不存在的账号 label。
         """
+        def report(percent: int, text: str) -> None:
+            if on_progress is not None:
+                on_progress(max(0, min(100, int(percent))), text)
+
         accounts = self.repos.accounts.list_all(enabled_only=True)
         if account_labels:
             wanted = {label.strip() for label in account_labels if label.strip()}
@@ -121,41 +128,71 @@ class WishlistService:
             accounts = [a for a in accounts if a.label in wanted]
 
         # 汇率：每日一次；force_rates 时强制刷新（刷新失败的降级在 ExchangeRateService 内部完成）
+        currencies = {a.wallet_currency for a in accounts if a.wallet_currency}
         if force_rates:
-            currencies = {a.wallet_currency for a in accounts if a.wallet_currency}
+            report(6, "刷新今日汇率…")
             self.scanner.rates.refresh_daily(currencies, force=True)
+        else:
+            self.scanner.rates.refresh_daily(currencies)
 
-        # 已有报价（含此前探测缓存）的 CNY 金额按最新汇率重算，避免汇率更新后仍用旧折算值比价
+        # 已有报价（含此前探测缓存）的折算金额按最新汇率重算，避免汇率更新后仍用旧折算值比价
+        report(12, "按最新汇率重算历史报价…")
         repriced = self.reprice_quotes()
 
         if cancel_check:
             cancel_check()
 
-        # 0) 刷新“已拥有游戏 → DLC”元数据目录（用于清理愿望单时保护未拥有的 DLC）
-        owned = self.owned_appids()
-        self._refresh_dlc_catalog(owned, cancel_check=cancel_check)
+        # 1) 扫描愿望单 + 地区报价（逐账号上报进度）
+        def scan_progress(done: int, total: int, message: str) -> None:
+            percent = 15 + (int(40 * done / max(1, total)))
+            report(percent, message)
 
-        # 1) 扫描愿望单 + 地区报价
-        scan = self.scanner.scan_accounts(accounts, cancel_check=cancel_check)
+        scan = self.scanner.scan_accounts(
+            accounts, cancel_check=cancel_check, on_progress=scan_progress
+        )
         participating = [a for a in accounts if a.label in set(scan.scanned)]
 
         # 2) 游戏全集 = 参与账号当前愿望单的并集
         members = self._members_for(participating)
         appids: Set[int] = set(members)
 
+        # 2.5) 仅对“愿望单中的非已拥有游戏”批量刷新类型/父游戏元数据，用于保护未拥有的 DLC
+        owned = self.owned_appids()
+        candidate_appids = sorted(a for a in appids if a not in owned)
+        if candidate_appids:
+            report(58, f"识别愿望单中的 DLC（共 {len(candidate_appids)} 个候选）…")
+            self._refresh_dlc_catalog(candidate_appids, cancel_check=cancel_check)
+
         # 3) 为缺失账号补探测报价（发现更便宜地区 → 触发 add）
+        def probe_progress(done: int, total: int, message: str) -> None:
+            report(60 + int(20 * done / max(1, total)), message)
+
         probed = 0
         if self.probe_missing and appids and participating:
-            probed = self.scanner.probe_missing(participating, sorted(appids), cancel_check=cancel_check)
+            probed = self.scanner.probe_missing(
+                participating,
+                sorted(appids),
+                cancel_check=cancel_check,
+                on_progress=probe_progress,
+            )
 
         # 4) 比价并生成调度动作
+        report(80, "生成比价与愿望单调度决策…")
         decisions = self._decide(participating, members)
         actions = flatten_actions(decisions)
 
         # 5) 执行（或 dry-run）
         if cancel_check:
             cancel_check()
-        execution = self.executor.execute(actions, dry_run=dry_run, cancel_check=cancel_check)
+        report(84, "执行愿望单增删…" if not dry_run else "生成预览计划…")
+
+        def exec_progress(done: int, total: int, message: str) -> None:
+            report(84 + int(6 * done / max(1, total)), message)
+
+        execution = self.executor.execute(
+            actions, dry_run=dry_run, cancel_check=cancel_check, on_progress=exec_progress
+        )
+        report(92, "同步完成")
         return SyncOutcome(
             decisions=decisions,
             execution=execution,
@@ -174,43 +211,60 @@ class WishlistService:
             if game.account_id in enabled and not game.is_family_shared
         }
 
-    def is_protected_dlc(self, appid: int, owned: Optional[Set[int]] = None) -> bool:
-        """判断某愿望单条目是否为「已拥有基础游戏但未实际拥有」的 DLC。
+    def protected_dlc_ids(self, owned: Optional[Set[int]] = None) -> Set[int]:
+        """返回「已拥有基础游戏、但自身未实际拥有」的子内容 AppID 集合（只读本地缓存）。"""
+        owned = owned if owned is not None else self.owned_appids()
+        if not owned:
+            return set()
+        return {appid for appid in self.repos.app_meta.children_of(owned) if appid not in owned}
 
-        只有同时满足以下条件才保护：
-        - appid 本身不在直接拥有集合里；
-        - 本地 app_meta 缓存标明它是某个已直接拥有基础游戏的 DLC。
-        """
+    def is_protected_dlc(
+        self, appid: int, owned: Optional[Set[int]] = None, protected_ids: Optional[Set[int]] = None
+    ) -> bool:
+        """判断某愿望单条目是否为「已拥有基础游戏但未实际拥有」的 DLC。"""
+        if protected_ids is not None:
+            return int(appid) in protected_ids
         owned = owned if owned is not None else self.owned_appids()
         if appid in owned:
             return False
-        meta = self.repos.app_meta.get(appid)
-        if meta and meta["app_type"] == "dlc" and meta["fullgame_appid"] in owned:
-            return True
-        parent = self.repos.app_meta.dlc_fullgame_map().get(appid)
+        parent = self.repos.app_meta.dlc_fullgame_map().get(int(appid))
         return parent is not None and parent in owned
 
     def _refresh_dlc_catalog(
-        self, owned: Set[int], *, cancel_check: Optional[Callable[[], None]] = None
+        self,
+        appids: Sequence[int],
+        *,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> None:
-        """按已拥有基础游戏查询其 DLC 清单并缓存（失败仅告警，不中断同步）。"""
-        stale = self.repos.app_meta.stale_appids(owned) if owned else []
-        for appid in stale:
-            if cancel_check:
-                cancel_check()
-            try:
-                meta = self.scanner.store_api.get_app_meta(appid)
-            except Exception as exc:  # noqa: BLE001 - 单个游戏元数据失败不影响整体
-                self.scanner._warn(f"查询 AppID {appid} 的 DLC 元数据失败：{exc}")
-                continue
+        """批量刷新愿望单候选 AppID 的类型/父游戏关系（每批最多 120 个，失败仅告警）。
+
+        仅查询缓存缺失或过期的 AppID；即使全部未命中，也只需个位数次批量请求，
+        不会像逐个查询已拥有游戏那样耗时数分钟。
+        """
+        if not appids:
+            return
+        stale = self.repos.app_meta.stale_appids(appids)
+        if not stale:
+            return
+        if cancel_check:
+            cancel_check()
+        try:
+            metas = self.scanner.store_api.get_items_meta(stale)
+        except Exception as exc:  # noqa: BLE001 - 元数据失败不影响比价主流程
+            self.scanner._warn(f"批量获取应用元数据失败（DLC 保护可能暂不生效）：{exc}")
+            return
+        for appid, meta in metas.items():
             self.repos.app_meta.upsert(
                 appid,
                 app_type=meta.app_type,
                 fullgame_appid=meta.fullgame_appid,
                 dlc_appids=meta.dlc_appids,
             )
-            for dlc in meta.dlc_appids:
-                self.repos.app_meta.upsert(dlc, app_type="dlc", fullgame_appid=appid)
+        missing = [a for a in stale if a not in metas]
+        if missing:
+            self.scanner._warn(
+                f"有 {len(missing)} 个 AppID 未取到商店元数据（DLC 保护对它们暂不生效）"
+            )
 
     def reprice_quotes(self) -> int:
         """用当前汇率重算数据库内全部可用报价的 ``price_cny``。
@@ -296,6 +350,8 @@ class WishlistService:
         quotes_by_appid = self.repos.wishlist.quotes_by_appid()
         names = self._names_by_appid()
         owned = self.owned_appids()
+        protected_ids = self.protected_dlc_ids(owned)
+        symbol = CURRENCY_SYMBOLS.get(self.base_currency, self.base_currency + " ")
         decisions: List[AppDecision] = []
         for appid in sorted(members):
             offers = [
@@ -311,8 +367,8 @@ class WishlistService:
                     current_wishlist_account_ids=members.get(appid, []),
                     tolerance_cny=self.tolerance_cny,
                     owned_appids=owned,
-                    protected_dlc=self.is_protected_dlc(appid, owned),
-                    currency_symbol=CURRENCY_SYMBOLS.get(self.base_currency, self.base_currency + " "),
+                    protected_dlc=appid in protected_ids,
+                    currency_symbol=symbol,
                 )
             )
         return decisions

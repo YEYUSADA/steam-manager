@@ -373,6 +373,75 @@ class StoreApi:
         return result
 
     # ------------------------------------------------------------ 游戏名称本地化
+    def get_items_meta(
+        self,
+        appids: Sequence[int],
+        *,
+        batch_size: int = 120,
+    ) -> Dict[int, AppMeta]:
+        """批量获取 AppID 的类型与父游戏关系（DLC / 原声带等）。
+
+        使用 ``IStoreBrowseService/GetItems``：返回项中的 ``related_items.parent_appid``
+        指向基础游戏，用于“已拥有基础游戏但未实际拥有 DLC 时保留愿望单”。
+
+        Args:
+            appids: AppID 列表
+            batch_size: 单批数量（建议 ≤ 120）
+
+        Returns:
+            ``{appid: AppMeta}``；未取到的 AppID 不会出现在结果中。
+        """
+        unique = list(dict.fromkeys(int(a) for a in appids))
+        if not unique:
+            return {}
+        result: Dict[int, AppMeta] = {}
+        size = max(1, int(batch_size))
+        for start in range(0, len(unique), size):
+            chunk = unique[start : start + size]
+            payload = {
+                "ids": [{"appid": appid} for appid in chunk],
+                "context": {"language": "english", "country_code": "US", "steam_realm": 1},
+                "data_request": {
+                    "include_basic_info": False,
+                    "include_assets": False,
+                    "include_reviews": False,
+                    "include_links": False,
+                },
+            }
+            try:
+                data = self.http.get_json(
+                    f"{BASE_API}/IStoreBrowseService/GetItems/v1/",
+                    params={"input_json": json.dumps(payload, separators=(",", ":"))},
+                )
+            except SteamError as exc:
+                logger.warning("批量获取应用元数据失败（本批 %d 个跳过）：%s", len(chunk), exc)
+                continue
+            items = data.get("response", {}).get("store_items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                appid = _to_int(item.get("appid") or item.get("id"))
+                if appid is None:
+                    continue
+                related = item.get("related_items") if isinstance(item.get("related_items"), dict) else {}
+                parent = _to_int(related.get("parent_appid"))
+                raw_type = item.get("type")
+                if parent is not None and parent != appid:
+                    app_type = "dlc"
+                elif raw_type in (0, "0", None):
+                    app_type = "game"
+                else:
+                    app_type = str(raw_type)
+                result[appid] = AppMeta(
+                    appid=appid,
+                    app_type=app_type,
+                    fullgame_appid=parent if parent != appid else None,
+                    dlc_appids=(),
+                )
+        return result
+
     def get_app_meta(self, appid: int) -> AppMeta:
         """查询某 AppID 的类型、DLC 列表与所属基础游戏。
 

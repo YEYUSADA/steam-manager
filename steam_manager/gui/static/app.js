@@ -1184,17 +1184,30 @@
     var d = st.compare;
     if (!d) { box.innerHTML = ''; return; }
     var displayName = (d.name && d.name.indexOf('App ') !== 0) ? d.name : (st.pageTitle || d.name);
-    var canAdd = d.has_quotes && d.min_price_cny !== null;
+    var canAdd = !d.is_owned && d.has_quotes && d.lowest_price_cny !== null;
+    var displayLowest = d.lowest_price_cny !== null && d.lowest_price_cny !== undefined ? d.lowest_price_cny : d.min_price_cny;
     var html = '<div class="cmp-cover">' + gameImg(d.appid, 'capsule_big', displayName) + '</div>' +
       '<div class="cmp-title">' + esc(displayName) + '</div>' +
       '<div class="cmp-meta">AppID ' + d.appid + ' · 容差 ' + fmtBase(d.tolerance_cny) +
       (d.is_owned ? ' · <span style="color:#c8ee62">已直接拥有</span>' : '') +
       (d.is_unowned_dlc ? ' · <span style="color:#a6dcff">未拥有 DLC（已保留）</span>' : '') +
       (d.quoted_at ? ' · 报价更新 ' + esc(String(d.quoted_at).slice(5, 16)) : '') + '</div>';
-    if (!d.has_quotes) html += '<div class="cmp-note">正在等待或暂未获取到各区报价，可点下方“刷新各区价格”重新检索。</div>';
-    else if (d.min_price_cny === null) html += '<div class="cmp-note warn">所有账号地区均无可用报价（可能尚未发售、全区锁区或暂不可购买），暂时无法加入愿望单比价。</div>';
-    else html += '<div class="cmp-lowest"><div><span class="lbl">各区最低价</span><b>' + fmtBase(d.min_price_cny) + '</b></div>' +
-      '<div class="cmp-targets"><span class="lbl">目标低价区账号</span><span>' + esc((d.target_accounts || []).join('、') || '-') + '</span></div></div>';
+    if (d.is_owned) {
+      html += '<div class="cmp-note" style="color:#c8ee62;background:rgba(164,208,7,0.08);border:1px solid rgba(164,208,7,0.2)">' +
+        '你已直接拥有该游戏' + ((d.owned_by && d.owned_by.length) ? '（账号：' + esc(d.owned_by.join('、')) + '）' : '') +
+        '，无需加入愿望单；以下为各区参考价格。</div>';
+    } else if (d.is_unowned_dlc) {
+      html += '<div class="cmp-note">对应基础游戏已直接拥有，但此 DLC 尚未拥有，可正常加入愿望单。</div>';
+    } else if (!d.has_quotes) {
+      html += '<div class="cmp-note">正在等待或暂未获取到各区报价，可点下方“刷新各区价格”重新检索。</div>';
+    } else if (d.lowest_price_cny === null || d.lowest_price_cny === undefined) {
+      html += '<div class="cmp-note warn">所有账号地区均无可用报价（可能尚未发售、全区锁区或暂不可购买），暂时无法加入愿望单比价。</div>';
+    }
+    if (displayLowest !== null && displayLowest !== undefined) {
+      html += '<div class="cmp-lowest"><div><span class="lbl">' + (d.is_owned ? '各区最低参考价' : '各区最低价') + '</span><b>' + fmtBase(displayLowest) + '</b></div>' +
+        '<div class="cmp-targets"><span class="lbl">' + (d.is_owned ? '已直接拥有' : '目标低价区账号') + '</span><span>' +
+        esc(d.is_owned ? ((d.owned_by || []).join('、') || '-') : ((d.target_accounts || []).join('、') || '-')) + '</span></div></div>';
+    }
     if (d.offers && d.offers.length) {
       html += '<div class="cmp-offers">';
       d.offers.forEach(function (o) {
@@ -1220,7 +1233,8 @@
     if (d.in_wishlist_accounts && d.in_wishlist_accounts.length) html += '<div class="cmp-wl-line">当前在愿望单：<b>' + esc(d.in_wishlist_accounts.join('、')) + '</b></div>';
     if (d.missing_accounts && d.missing_accounts.length && !d.refreshed) html += '<div class="side-muted">尚未查询报价的账号：' + esc(d.missing_accounts.map(function (a) { return a.label; }).join('、')) + '</div>';
     html += '<div class="cmp-actions">' +
-      '<button class="btn primary" id="cmpAddBtn"' + (canAdd ? '' : ' disabled') + '>加入愿望单（自动低价区）</button>' +
+      '<button class="btn primary" id="cmpAddBtn"' + (canAdd ? '' : ' disabled') + '>' +
+      (d.is_owned ? '已拥有该游戏' : '加入愿望单（自动低价区）') + '</button>' +
       '<button class="btn ghost small" id="cmpRefreshBtn">刷新各区价格</button></div>';
     box.innerHTML = html;
     var addBtn = document.getElementById('cmpAddBtn');
@@ -1249,7 +1263,7 @@
     document.getElementById('accPassLogin').onclick = function () { openUnifiedLoginModal(null, 'password'); };
     document.getElementById('accLogin').onclick = function () { openUnifiedLoginModal(null, 'qr'); };
     document.getElementById('accRefresh').onclick = function () { loadPage('accounts'); };
-    document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号 · 点击“登录”可在扫码与账号密码之间自由切换';
+    document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号';
     if (!data.accounts.length) {
       document.getElementById('page').innerHTML =
         '<div class="empty"><h3>还没有 Steam 账号</h3><p>直接用“账号密码登录”登录并自动绑定 SteamID、客户端登录名、钱包地区/货币与 Web API Key；<br>或用“扫码登录”获取商店 Cookie 后再添加账号。</p>' +
@@ -1621,7 +1635,9 @@
       return '<tr><td><b>' + esc(r.currency) + '</b>' + (r.is_base ? ' <span class="chip blue">基准</span>' : '') + '</td><td class="mono">' + Number(r.rate).toFixed(6) + '</td><td>' + esc(r.source_text) + '</td><td class="mono">' + esc(r.rate_date) + '</td><td>' + (r.is_base ? '<span class="chip blue">基准货币</span>' : (r.stale ? '<span class="chip yellow">历史缓存</span>' : '<span class="chip green">今日生效</span>')) + '</td></tr>';
     }).join('');
     document.getElementById('page').innerHTML =
-      '<div class="card" style="margin-bottom:14px"><div class="muted small" style="line-height:1.9">当前基准货币 <b>' + esc(data.base) + ' ' + esc(data.base_symbol || '') + '</b>（可在右上角随时切换，默认人民币 CNY）。所有比价金额与容差均按基准货币展示；每天首次同步会自动联网获取今日汇率并复用当日缓存。</div></div>' +
+      '<div class="card" style="margin-bottom:14px"><div class="muted small" style="line-height:1.9">当前基准货币 <b>' + esc(data.base) + ' ' + esc(data.base_symbol || '') + '</b>（可选 CNY / HKD / TWD / USD / EUR / GBP / JPY / CAD，默认 CNY）。所有比价金额与容差均按基准货币展示；每天首次同步会自动联网获取今日汇率并复用当日缓存。</div>' +
+      (data.source_note ? '<div class="muted small" style="line-height:1.9;margin-top:6px">' + esc(data.source_note) + (data.source_url ? ' 接口：<span class="mono">' + esc(data.source_url) + '</span>' : '') + '</div>' : '') +
+      '</div>' +
       '<div class="card">' + (data.rows.length
         ? '<table class="table"><thead><tr><th>货币</th><th>1 单位货币 = ? ' + esc(data.base) + '</th><th>来源</th><th>汇率日期</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table>'
         : '<div class="empty"><h3>还没有汇率数据</h3><p>点右上角“立即刷新汇率”联网获取，或先扫描愿望单自动获取。</p></div>') + '</div>';
@@ -1649,7 +1665,6 @@
       '<div class="k">配置文件</div><div class="v mono">' + esc(d.config_path) + '</div>' +
       '<div class="k">数据目录</div><div class="v mono">' + esc(d.data_dir) + '</div>' +
       '<div class="k">请求限速</div><div class="v">' + d.http.min_delay_seconds + '–' + d.http.max_delay_seconds + ' 秒/请求，失败重试 ' + d.http.max_retries + ' 次</div>' +
-      '<div class="k">语言</div><div class="v">' + esc(d.steam_api.language) + '</div>' +
       '<div class="k">登录超时</div><div class="v">等待登录 ' + d.steam.login_timeout_seconds + ' 秒（关闭等待 ' + d.steam.shutdown_timeout_seconds + ' 秒）</div>' +
       '</div></div></div>';
     document.getElementById('cfgSave').onclick = function () {

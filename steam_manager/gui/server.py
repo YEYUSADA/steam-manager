@@ -679,16 +679,12 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
     server: GuiServer
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003 - 基类接口
-        """带时间戳的 HTTP 访问日志：API 为 INFO，静态资源为 DEBUG。"""
+        """HTTP 访问日志仅写入 DEBUG（避免轮询请求刷屏，控制台保留业务操作日志）。"""
         try:
             message = fmt % args
         except Exception:  # noqa: BLE001 - 基类格式异常时降级
             message = " ".join(str(a) for a in args)
-        is_poll = "/status" in self.path or "/api/jobs/j" in self.path
-        if self.path.startswith("/api/") and not is_poll:
-            logger.info("HTTP %s %s", self.command, message)
-        else:
-            logger.debug("HTTP %s %s", self.command, message)
+        logger.debug("HTTP %s %s", self.command, message)
 
     def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: N802 - 基类接口
         """客户端主动断开（如浏览器刷新/关闭连接）属正常现象，不打印异常堆栈。"""
@@ -798,7 +794,13 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "version": __version__})
             return
         if path == "/api/jobs":
-            self._send_json({"jobs": self.server.jobs.list(), "active": self.server.jobs.active_snapshot()})
+            self._send_json(
+                {
+                    "jobs": self.server.jobs.list(),
+                    "active": self.server.jobs.active_snapshot(),
+                    "summary": self.server.jobs.summary(),
+                }
+            )
             return
         if path.startswith("/api/jobs/"):
             job = self.server.jobs.get(path[len("/api/jobs/"):])
@@ -908,10 +910,6 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
         self._send_json(job, 202)
 
     def _handle_post_api(self, path: str, body: Dict[str, Any]) -> None:
-        # 敏感字段（密码/令牌/密钥）绝不写入日志
-        safe_keys = sorted(k for k in body if k not in {"password", "guard_code", "shared_secret", "web_api_key"})
-        if path.startswith("/api/jobs/"):
-            logger.info("操作请求：POST %s %s", path, {k: body[k] for k in safe_keys})
         try:
             if path == "/api/accounts":
                 with _quiet_context(self.server.config_path) as ctx:

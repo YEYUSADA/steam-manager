@@ -192,7 +192,7 @@ def test_static_pages_and_health(server):
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.6.0"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.6.1"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 
@@ -310,8 +310,12 @@ def test_rates_payload_config_read_and_update(server):
     assert res["config"]["exchange"]["base_symbol"] == "$"
     status, rates = http_json(server, "/api/rates")
     assert rates["base"] == "USD" and rates["base_symbol"] == "$"
+    assert rates["supported"] == ["CNY", "HKD", "TWD", "USD", "EUR", "GBP", "JPY", "CAD"]
+    assert "ExchangeRate-API" in rates["source_note"]
     assert {r["currency"]: r["is_base"] for r in rates["rows"]}["USD"] is True
     status, err = http_json(server, "/api/config", method="POST", body={"base_currency": "FAKE"})
+    assert status == 400
+    status, err = http_json(server, "/api/config", method="POST", body={"base_currency": "KRW"})
     assert status == 400
 
 
@@ -808,6 +812,9 @@ def test_parallel_job_is_queued_and_cancellable_via_http(server, monkeypatch):
     gate.set()
     finished = wait_job(server, first["id"])
     assert finished["status"] == "success"
+    status, listing = http_json(server, "/api/jobs")
+    assert status == 200 and listing["summary"]["success"] == 1
+    assert listing["summary"]["cancelled"] == 1 and listing["summary"]["total"] == 2
 
 
 def test_login_status_and_validation(server):
@@ -1333,9 +1340,10 @@ def test_store_compare_cached_prices_targets_and_wishlist_state(server):
     assert data["appid"] == 620 and data["name"] == "传送门 2"
     assert data["has_quotes"] is True and data["is_owned"] is True
     assert data["min_price_cny"] is None and data["target_accounts"] == []
+    assert data["owned_by"] == ["main"] and abs(data["lowest_price_cny"] - 69.93) < 0.01
     assert data["in_wishlist_accounts"] == ["main", "alt1"]
     offers = {o["account_label"]: o for o in data["offers"]}
-    assert not offers["alt2"]["is_lowest"] and not offers["alt2"]["is_target"] and not offers["alt2"]["in_wishlist"]
+    assert offers["alt2"]["is_lowest"] and not offers["alt2"]["is_target"] and not offers["alt2"]["in_wishlist"]
     assert offers["main"]["in_wishlist"] and not offers["main"]["is_target"]
     assert abs(offers["main"]["price_cny"] - 99.0) < 0.01 and offers["main"]["local_price"] == "¥99.00"
     actions = {(a["account_label"], a["action"]) for a in data["actions"]}
@@ -1404,3 +1412,75 @@ def test_store_compare_auto_refreshes_on_entering_game_page(server, monkeypatch)
     status, second = http_json(server, "/api/store/compare", method="POST", body=payload)
     assert status == 200 and second["refreshed"] is False and len(calls) == 3
     assert abs(second["min_price_cny"] - first["min_price_cny"]) < 0.01
+
+
+def test_gui_logging_writes_timestamped_file_and_trims_http_spam(tmp_path, caplog):
+    """后台日志落盘带时间戳；HTTP 轮询访问日志为 DEBUG，不再刷满控制台。"""
+    import logging
+
+    from steam_manager.cli.gui_cmds import setup_gui_logging
+    from steam_manager.gui.server import create_gui_server
+
+    cfg = tmp_path / "config.yaml"
+    log_path = setup_gui_logging(cfg)
+    assert log_path is not None and log_path.parent == cfg.parent / "logs"
+    target = logging.getLogger("steam_manager")
+    try:
+        target.info("测试后台操作日志")
+        for handler in target.handlers:
+            handler.flush()
+        text = log_path.read_text(encoding="utf-8")
+        assert "测试后台操作日志" in text
+        assert "[" in text and "] [INFO" in text
+    finally:
+        for handler in list(target.handlers):
+            if getattr(handler, "_steam_manager_gui_console", False) or (
+                isinstance(handler, logging.FileHandler) and Path(handler.baseFilename) == log_path.resolve()
+            ):
+                target.removeHandler(handler)
+                handler.close()
+
+    fx = Fixture(tmp_path)
+    srv = create_gui_server(fx.config_path, host="127.0.0.1", port=0).start_background()
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="steam_manager.gui.server"):
+            status, _ = http_json(srv, "/api/jobs")
+            assert status == 200
+        assert not any("HTTP GET" in rec.getMessage() for rec in caplog.records)
+    finally:
+        srv.close()
+
+
+def test_wishlist_sync_reports_progress_and_batches_dlc_meta(server, monkeypatch):
+    """同步过程逐账号上报进度日志，且只批量查询愿望单候选的 DLC 元数据（不逐个扫已拥有游戏）。"""
+    from steam_manager.steam_api.endpoints import AppMeta
+
+    batch_calls: List[List[int]] = []
+
+    def fake_items_meta(self, appids, **kw):
+        batch_calls.append([int(a) for a in appids])
+        return {int(a): AppMeta(int(a), "game", None, ()) for a in appids}
+
+    monkeypatch.setattr(StoreApi, "get_items_meta", fake_items_meta)
+    monkeypatch.setattr(
+        StoreApi,
+        "get_wishlist",
+        lambda self, steam_id64: [WishlistEntry(3978320, "13 柱庭 / Cabal 13")],
+    )
+    monkeypatch.setattr(
+        StoreApi,
+        "get_prices_bulk",
+        lambda self, appids, country_code, default_currency=None: {
+            int(a): PriceInfo(int(a), True, "USD", 999) for a in appids
+        },
+    )
+    status, job = http_json(server, "/api/jobs/wishlist-scan", method="POST", body={})
+    assert status == 202
+    finished = wait_job(server, job["id"])
+    assert finished["status"] == "success", flat_job_text(finished)
+    assert finished["progress"] == 100
+    texts = [line["text"] for line in finished["lines"]]
+    assert any("扫描账号 [main]" in t for t in texts)
+    # 只对愿望单候选（3978320）批量查询一次元数据，而不是逐个查询全部已拥有游戏
+    assert batch_calls == [[3978320]]

@@ -65,6 +65,7 @@ class WishlistExecutor:
         *,
         dry_run: bool = False,
         cancel_check: Optional[Callable[[], None]] = None,
+        on_progress: Optional[Callable[[int, int, str], None]] = None,
     ) -> ExecutionReport:
         """执行一批动作。
 
@@ -78,9 +79,16 @@ class WishlistExecutor:
         report = ExecutionReport(dry_run=dry_run, planned=list(actions))
         if dry_run:
             return report
-        for action in actions:
+        total = len(actions)
+        for index, action in enumerate(actions, start=1):
             if cancel_check:
                 cancel_check()
+            if on_progress:
+                on_progress(
+                    index - 1,
+                    total,
+                    f"{'添加' if action.action == ACTION_ADD else '移除'} [{action.account_label}] {action.game_name or action.appid}（{index}/{total}）…",
+                )
             try:
                 session = self._get_session(action.account_id)
                 if action.action == ACTION_ADD:
@@ -96,15 +104,21 @@ class WishlistExecutor:
                 self._record(action, "auth_error", detail)
                 report.failed.append((action, detail))
                 self._warn(f"[{action.account_label}] {action.action} {action.appid} 失败：{detail}")
+                if on_progress:
+                    on_progress(index, total, f"[{action.account_label}] 操作失败（{index}/{total}）")
                 continue
             except SteamError as exc:
                 detail = f"接口调用失败（已重试）：{exc}"
                 self._record(action, "failed", detail)
                 report.failed.append((action, detail))
                 self._warn(f"[{action.account_label}] {action.action} {action.appid} 失败：{detail}")
+                if on_progress:
+                    on_progress(index, total, f"[{action.account_label}] 操作失败（{index}/{total}）")
                 continue
             self._record(action, "success", action.reason)
             report.succeeded.append(action)
+            if on_progress:
+                on_progress(index, total, f"[{action.account_label}] 操作成功（{index}/{total}）")
         return report
 
     # ------------------------------------------------------------------ 内部
