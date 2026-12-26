@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import typer
 
+from steam_manager.auth.account_binder import (
+    DEFAULT_API_KEY_DOMAIN,
+    AccountBinder,
+    AccountBindError,
+)
+from steam_manager.auth.password_login import (
+    PasswordLoginError,
+    SteamPasswordLogin,
+    build_cookie_http_client,
+)
 from steam_manager.auth.session import (
     CookieFormatError,
     load_cookies_file,
@@ -15,7 +25,7 @@ from steam_manager.auth.session import (
 )
 from steam_manager.auth.steam_guard import SteamGuardError, validate_shared_secret
 from steam_manager.auth.vault import VaultError
-from steam_manager.auth.web_login import SteamWebLogin
+from steam_manager.auth.web_login import SteamWebLogin, WebLoginError
 from steam_manager.cli import ui
 from steam_manager.cli.context import AppContext
 from steam_manager.cli.login_web import (
@@ -346,3 +356,232 @@ def account_login(
             web.close()
         finally:
             http_client.close()
+
+
+def _print_bound_profile(profile: Any, *, title: str = "自动绑定结果") -> None:
+    """以表格展示绑定结果（绝不输出 Cookie / 密码 / 令牌 / Web API Key 明文）。"""
+    table = ui.new_table(title, ["项目", "结果"])
+    table.add_row("账号别名", ui.esc(profile.label))
+    table.add_row("SteamID64", profile.steam_id64)
+    table.add_row("Steam 客户端登录名", ui.esc(profile.account_name or "-"))
+    table.add_row("个人昵称", ui.esc(profile.persona_name or "-"))
+    table.add_row("钱包地区 / 货币", f"{(profile.wallet_country or '-').upper()} / {profile.wallet_currency or '-'}")
+    table.add_row("商店 Cookie", "[green]已保存[/green]" if profile.has_cookie else "[red]未保存[/red]")
+    key_text = "[green]已绑定[/green]" if profile.has_web_api_key else "[dim]未获取[/dim]"
+    if profile.api_key_created:
+        key_text += "（本次自动创建）"
+    table.add_row("Web API Key", key_text)
+    ui.console.print(table)
+    for warning in profile.warnings:
+        ui.warn(warning)
+
+
+def _login_http_settings(app_ctx: AppContext) -> tuple:
+    """返回登录 HTTP 客户端的代理与超时参数。"""
+    proxy = app_ctx.config.get("http.proxy") or None
+    timeout = float(app_ctx.config.get("http.timeout_seconds", 20.0))
+    return str(proxy) if proxy else None, timeout
+
+
+def _resolve_or_create_account(
+    app_ctx: AppContext,
+    *,
+    label: Optional[str],
+    steam_id64: str,
+    account_name: str,
+    guard_enabled: bool,
+) -> Any:
+    """按别名或 SteamID64 找到已有账号，必要时自动创建（用于密码登录）。"""
+    clean_label = (label or "").strip()
+    if clean_label:
+        existing = app_ctx.repos.accounts.get_by_label(clean_label)
+        if existing is not None:
+            if existing.steam_id64 != steam_id64:
+                raise ValueError(
+                    f"账号 [{clean_label}] 已绑定 SteamID64 {existing.steam_id64}，"
+                    f"与本次登录的 {steam_id64} 不一致；请换用正确的别名登录"
+                )
+            return existing
+    else:
+        existing = app_ctx.repos.accounts.get_by_steam_id(steam_id64)
+        if existing is not None:
+            return existing
+        base = "".join(ch for ch in account_name.lower() if ch.isalnum() or ch in "_-") or "steam"
+        clean_label = base
+        suffix = 2
+        while app_ctx.repos.accounts.get_by_label(clean_label) is not None:
+            clean_label = f"{base}_{suffix}"
+            suffix += 1
+    return app_ctx.repos.accounts.add(
+        label=clean_label,
+        steam_id64=steam_id64,
+        account_name=account_name,
+        guard_enabled=guard_enabled,
+        enabled=True,
+    )
+
+
+@account_app.command("login-password")
+def account_login_password(
+    ctx: typer.Context,
+    label: Optional[str] = typer.Option(None, "--label", "-l", help="绑定到的账号别名；不存在时按 SteamID 自动新建"),
+    account_name: Optional[str] = typer.Option(None, "--account-name", "-u", help="Steam 登录名（缺省取已绑定账号的登录名）"),
+    password: Optional[str] = typer.Option(None, "--password", "-p", help="Steam 密码（建议省略，交互输入不回显）"),
+    guard_code: Optional[str] = typer.Option(None, "--guard-code", help="5 位 Steam Guard 令牌或邮箱验证码"),
+    shared_secret: Optional[str] = typer.Option(None, "--shared-secret", help="Steam Guard shared_secret（自动生成令牌并加密保存）"),
+    auto_bind: bool = typer.Option(True, "--auto-bind/--no-auto-bind", help="授权自动获取并绑定客户端登录名、SteamID、钱包地区/货币、Web API Key"),
+    create_api_key: bool = typer.Option(False, "--create-api-key", help="额外授权：若账号尚未注册 Web API Key，则自动创建并绑定"),
+    api_key_domain: str = typer.Option(DEFAULT_API_KEY_DOMAIN, "--api-key-domain", help="自动创建 Web API Key 时绑定的域名"),
+    save_password: bool = typer.Option(False, "--save-password", help="加密保存密码到本地凭据仓库（默认仅本次登录使用）"),
+    timeout: float = typer.Option(90.0, "--timeout", help="等待手机/邮箱验证的最长秒数"),
+) -> None:
+    """账号密码 + Steam Guard 令牌登录，并在授权后自动获取并绑定账号信息。
+
+    流程：RSA 加密密码登录 → 提交令牌/邮箱码（或自动用 shared_secret 生成） →
+    落地商店/社区 Cookie → 读取 Steam 客户端登录名、SteamID64、钱包地区/货币与
+    Web API Key → 绑定到本地账号（敏感凭据加密落库，命令行不回显）。
+    """
+    app_ctx = _ctx(ctx)
+    existing = None
+    if label:
+        existing = app_ctx.repos.accounts.get_by_label(label.strip())
+        if existing is None and account_name is None:
+            ui.error(f"账号 [{label}] 不存在；新建账号时请同时提供 --account-name")
+            raise typer.Exit(code=1)
+    elif account_name is None:
+        ui.error("请提供 --account-name（Steam 登录名）或 --label（已有账号别名）")
+        raise typer.Exit(code=1)
+
+    login_name = (account_name or (existing.account_name if existing else "") or "").strip()
+    if not login_name:
+        ui.error("未能确定 Steam 登录名，请显式提供 --account-name")
+        raise typer.Exit(code=1)
+
+    existing_secrets = None
+    if existing is not None:
+        try:
+            existing_secrets = app_ctx.secrets.get(existing.id)
+        except VaultError as exc:
+            ui.error(f"读取账号 [{existing.label}] 的凭据失败：{exc}")
+            raise typer.Exit(code=1)
+
+    if password is None:
+        try:
+            password = typer.prompt("Steam 密码（输入不回显）", hide_input=True)
+        except (EOFError, KeyboardInterrupt):
+            ui.info("已取消登录")
+            return
+    if not password:
+        ui.error("密码不能为空")
+        raise typer.Exit(code=1)
+
+    secret = (shared_secret or (existing_secrets.shared_secret if existing_secrets else None) or "").strip() or None
+    if secret:
+        try:
+            validate_shared_secret(secret)
+        except SteamGuardError as exc:
+            ui.error(str(exc))
+            raise typer.Exit(code=1)
+
+    proxy, http_timeout = _login_http_settings(app_ctx)
+    http_client = build_login_http_client(proxy=proxy, timeout=http_timeout)
+    login = SteamPasswordLogin(http_client)
+    prompt_left = [3]
+
+    def _code_provider(_session: Any) -> Optional[str]:
+        if prompt_left[0] <= 0:
+            return None
+        prompt_left[0] -= 1
+        try:
+            return typer.prompt("请输入 5 位 Steam Guard 令牌或邮箱验证码").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    try:
+        ui.info("正在使用账号密码 + Steam Guard 登录…")
+        result = login.login(
+            login_name,
+            password,
+            guard_code=guard_code,
+            shared_secret=secret,
+            code_provider=_code_provider,
+            on_state=ui.info,
+            timeout=timeout,
+        )
+        try:
+            steam_id = validate_steam_id64(result.steam_id64)
+        except ValueError as exc:
+            ui.error(f"登录成功但未能识别 SteamID64：{exc}")
+            raise typer.Exit(code=1)
+
+        try:
+            account = _resolve_or_create_account(
+                app_ctx,
+                label=label,
+                steam_id64=steam_id,
+                account_name=result.account_name or login_name,
+                guard_enabled=bool(secret or result.guard_type != "none"),
+            )
+            profile = AccountBinder(app_ctx, login).bind(
+                account.id,
+                steam_id64=steam_id,
+                account_name_hint=result.account_name or login_name,
+                cookies=result.cookies,
+                community_cookies=result.community_cookies,
+                access_token=result.access_token,
+                password=password if save_password else None,
+                shared_secret=secret,
+                guard_enabled=bool(secret or result.guard_type != "none"),
+                auto_bind=auto_bind,
+                create_api_key=create_api_key,
+                api_key_domain=api_key_domain,
+            )
+        except (ValueError, AccountBindError, sqlite3.IntegrityError, VaultError) as exc:
+            ui.error(f"登录成功但绑定失败：{exc}")
+            raise typer.Exit(code=1)
+        ui.ok(f"账号 [{profile.label}] 登录成功并已绑定。")
+        _print_bound_profile(profile)
+    except (PasswordLoginError, WebLoginError) as exc:
+        ui.error(str(exc))
+        raise typer.Exit(code=1)
+    finally:
+        http_client.close()
+
+
+@account_app.command("auto-bind")
+def account_auto_bind(
+    ctx: typer.Context,
+    label: str = typer.Argument(..., help="已保存商店 Cookie 的账号别名"),
+    create_api_key: bool = typer.Option(False, "--create-api-key", help="额外授权：若未注册 Web API Key 则自动创建"),
+    api_key_domain: str = typer.Option(DEFAULT_API_KEY_DOMAIN, "--api-key-domain", help="创建 Web API Key 时绑定的域名"),
+) -> None:
+    """用已保存的商店 Cookie 重新自动发现并绑定客户端登录名 / 钱包 / Web API Key。"""
+    app_ctx = _ctx(ctx)
+    account = app_ctx.repos.accounts.get_by_label(label.strip())
+    if account is None:
+        ui.error(f"未找到账号别名：[{label}]")
+        raise typer.Exit(code=1)
+    try:
+        secrets = app_ctx.secrets.get(account.id)
+    except VaultError as exc:
+        ui.error(f"读取凭据失败：{exc}")
+        raise typer.Exit(code=1)
+    if not secrets.has_store_session():
+        ui.error("该账号尚未保存商店 Cookie；请先执行 `account login-password` 或 `account login`")
+        raise typer.Exit(code=1)
+    proxy, timeout = _login_http_settings(app_ctx)
+    client = build_cookie_http_client(secrets.cookies or {}, proxy=proxy, timeout=timeout)
+    try:
+        profile = AccountBinder(app_ctx, SteamPasswordLogin(client)).bind(
+            account.id,
+            auto_bind=True,
+            create_api_key=create_api_key,
+            api_key_domain=api_key_domain,
+        )
+    except (AccountBindError, VaultError) as exc:
+        ui.error(str(exc))
+        raise typer.Exit(code=1)
+    finally:
+        client.close()
+    ui.ok(f"账号 [{profile.label}] 自动绑定完成。")
+    _print_bound_profile(profile)

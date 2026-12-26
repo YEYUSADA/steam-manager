@@ -119,3 +119,16 @@ def test_menu_gui_choice_runs_gui_command():
     assert code == 0
     assert calls == [["gui"]]
     assert any("可视化界面" in line for line in outs)
+
+
+def test_menu_password_login_choice_builds_command():
+    code, calls, outs = _run_menu(["14", "main", "alice", "23456", "y", "n", "", "0"])
+    assert code == 0
+    assert calls == [
+        [
+            "account", "login-password", "--auto-bind",
+            "--label", "main", "--account-name", "alice", "--guard-code", "23456",
+            "--create-api-key",
+        ]
+    ]
+    assert any("账号密码" in line for line in outs)

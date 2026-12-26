@@ -26,7 +26,7 @@ def _menu_text() -> str:
     return "\n".join(
         [
             "============================================================",
-            "  Steam 管家助手  v0.4.0  （Windows 便携版）",
+            "  Steam 管家助手  v0.5.0  （Windows 便携版）",
             "============================================================",
             "   1. 查看命令帮助",
             "   2. 添加账号（别名 / SteamID64 / 钱包地区）",
@@ -41,6 +41,7 @@ def _menu_text() -> str:
             "  11. 启动游戏（会切换 Steam 账号，谨慎）",
             "  12. 打开使用说明",
             "  13. 打开可视化界面（推荐：浏览器里看愿望单/游戏库/商店，可点击启动）",
+            "  14. 账号密码 + 令牌登录（授权后自动绑定 SteamID / 钱包 / Web API Key）",
             "   0. 退出",
             "============================================================",
         ]
@@ -153,6 +154,47 @@ def _cmd_login(input_fn: InputFn, run_fn: RunFn, out: Callable[[str], None]) -> 
     run_fn(["account", "login", *labels])
 
 
+def _cmd_login_password(input_fn: InputFn, run_fn: RunFn, out: Callable[[str], None]) -> None:
+    """菜单 14：账号密码 + 令牌登录，并在授权后自动绑定账号信息。
+
+    密码不经过菜单参数传递（避免进入命令行/进程列表），由子命令交互时隐藏输入。
+    """
+    out("[账号密码 + 令牌登录] 启动后按提示输入密码（不回显）；")
+    out("登录成功后自动获取并绑定 Steam 客户端登录名、SteamID、钱包地区/货币与 Web API Key。")
+    label = _ask("账号别名（已有账号可直接复用，新建账号必填）：", input_fn)
+    if label is None:
+        out("已取消。")
+        return
+    login_name = _ask("Steam 登录名（已有账号可留空，自动复用）：", input_fn)
+    if login_name is None:
+        out("已取消。")
+        return
+    guard_code = _ask("Steam Guard 5 位令牌 / 邮箱验证码（可留空，已配 shared_secret 会自动生成）：", input_fn)
+    if guard_code is None:
+        out("已取消。")
+        return
+    create_key = _ask("是否允许自动创建 Web API Key（仅在该账号尚未注册时）？[y/N]：", input_fn)
+    if create_key is None:
+        out("已取消。")
+        return
+    save_pwd = _ask("是否加密保存密码到本机？[y/N]：", input_fn)
+    if save_pwd is None:
+        out("已取消。")
+        return
+    args = ["account", "login-password", "--auto-bind"]
+    if label.strip():
+        args += ["--label", label.strip()]
+    if login_name.strip():
+        args += ["--account-name", login_name.strip()]
+    if guard_code.strip():
+        args += ["--guard-code", guard_code.strip()]
+    if create_key.strip().upper() in ("Y", "YES"):
+        args.append("--create-api-key")
+    if save_pwd.strip().upper() in ("Y", "YES"):
+        args.append("--save-password")
+    run_fn(args)
+
+
 def _cmd_search(input_fn: InputFn, run_fn: RunFn, out: Callable[[str], None]) -> None:
     """菜单 10：搜索游戏库。"""
     raw = _ask("输入游戏名关键字（中文名 / 英文名 / 常见俗称均可）或 AppID：", input_fn)
@@ -235,6 +277,8 @@ def interactive_menu(
             out("[可视化界面] 启动本地服务并自动打开浏览器；关闭浏览器页面不会结束服务。")
             out("按 Ctrl+C 可停止服务并回到本菜单。")
             run_fn(["gui"])
+        elif choice == "14":
+            _cmd_login_password(input_fn, run_fn, out)
         else:
             out("输入无效，请重新选择。")
         _pause(input_fn, out)

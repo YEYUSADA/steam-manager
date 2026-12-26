@@ -99,6 +99,7 @@ class SteamWebLogin:
         self.device_name = device_name
         self.platform_type = platform_type
         self.website_id = website_id
+        self.last_steam_id: Optional[str] = None
 
     # ------------------------------------------------------------------ 内部请求
     def _post_json(self, url: str, data: Mapping[str, str], *, headers: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
@@ -127,7 +128,14 @@ class SteamWebLogin:
             "X-Requested-With": "XMLHttpRequest",
         }
 
-    def _post_transfer(self, url: str, fields: Mapping[str, str], attempts: int = 3) -> httpx.Response:
+    def _post_transfer(
+        self,
+        url: str,
+        fields: Mapping[str, str],
+        attempts: int = 3,
+        *,
+        origin: str = "https://store.steampowered.com",
+    ) -> httpx.Response:
         """向 ``transfer_info`` 的 settoken 地址提交 multipart 表单，落地该域 Cookie。
 
         Steam 的 settoken 端点是 ``POST multipart/form-data``（字段 ``steamID`` /
@@ -142,7 +150,7 @@ class SteamWebLogin:
                 response = self.http.post(
                     url,
                     files=multipart,
-                    headers={"Accept": "application/json, text/plain, */*", "Origin": "https://store.steampowered.com"},
+                    headers={"Accept": "application/json, text/plain, */*", "Origin": origin},
                     follow_redirects=False,
                 )
             except httpx.HTTPError as exc:
@@ -227,7 +235,13 @@ class SteamWebLogin:
         # 未确认时会返回 had_remote_interaction 等字段，属正常等待状态
         return None
 
-    def finalize_web_session(self, tokens: AuthTokens, *, session_id: Optional[str] = None) -> Dict[str, str]:
+    def finalize_web_session(
+        self,
+        tokens: AuthTokens,
+        *,
+        session_id: Optional[str] = None,
+        include_community: bool = False,
+    ) -> Dict[str, str]:
         """用刷新令牌换取商店网页会话 Cookie。
 
         流程：``jwt/finalizelogin`` 返回 ``transfer_info`` 列表（每个域一条
@@ -259,6 +273,7 @@ class SteamWebLogin:
         if not isinstance(transfers, list) or not transfers:
             raise WebLoginError(f"换取代币失败：{self._error_hint(payload)}")
         steam_id = str(payload.get("steamID") or payload.get("steamid") or "")
+        self.last_steam_id = steam_id or None
         logger.debug(
             "finalizelogin 返回 %d 条 transfer：%s",
             len(transfers),
@@ -272,15 +287,23 @@ class SteamWebLogin:
                 continue
             url = str(info.get("url") or info.get("path") or "")
             raw_params = info.get("params") if isinstance(info.get("params"), Mapping) else {}
-            if not url.startswith("https://store.steampowered.com/"):
-                # 只关心商店域 Cookie；其它域（community / help / checkout）无需落地
+            allowed_hosts = ("store.steampowered.com", "steamcommunity.com") if include_community else (
+                "store.steampowered.com",
+            )
+            if not any(url.startswith(f"https://{host}/") for host in allowed_hosts):
+                # 默认只落地商店域 Cookie；include_community=True 时同时落地社区域（用于自动读取 Web API Key）
                 continue
+            origin = (
+                "https://steamcommunity.com"
+                if url.startswith("https://steamcommunity.com/")
+                else "https://store.steampowered.com"
+            )
             fields = {str(k): str(v) for k, v in raw_params.items()}
             # 协议要求：以 multipart 表单 POST {steamID, ...params}（GET 查询串不会下发 Cookie）
             transfer_steam_id = steam_id or fields.get("steamid") or fields.get("steamID") or ""
             if transfer_steam_id:
                 fields["steamID"] = transfer_steam_id
-            response = self._post_transfer(url, fields)
+            response = self._post_transfer(url, fields, origin=origin)
             logger.debug(
                 "settoken 返回 %s（Set-Cookie: %s，Location: %s）",
                 response.status_code,
@@ -297,14 +320,14 @@ class SteamWebLogin:
         return cookies
 
     # ------------------------------------------------------------------ 会话提取/校验
-    def collect_store_cookies(self) -> Dict[str, str]:
-        """从客户端 Cookie Jar 中提取会随请求发往商店域的 Cookie（最小集合）。
+    def collect_domain_cookies(self, host: str) -> Dict[str, str]:
+        """提取会随请求发往 ``host`` 的 Cookie（含匹配父域，同名优先更具体的域）。
 
-        Cookie 的 Domain 既可能是 ``store.steampowered.com`` / ``.store.steampowered.com``，
-        也可能是父域 ``.steampowered.com``——两者都会匹配商店请求，必须都收集；
-        同名 Cookie 优先取 Domain 更具体的那一个（主机 Cookie 优先于父域 Cookie）。
+        Cookie 的 Domain 既可能是 ``store.steampowered.com``，也可能是父域
+        ``.steampowered.com``——两者都会匹配商店请求，必须都收集；同名 Cookie 优先取
+        Domain 更具体的那一个（主机 Cookie 优先于父域 Cookie）。
         """
-        host = "store.steampowered.com"
+        host = host.lower().strip(".")
         matched: Dict[str, tuple] = {}
         for cookie in self.http.cookies.jar:
             domain = (cookie.domain or "").lower().lstrip(".")
@@ -319,6 +342,10 @@ class SteamWebLogin:
                 matched[name] = (rank, value)
         raw = {name: value for name, (_, value) in matched.items()}
         return minimal_cookie_dict(raw)
+
+    def collect_store_cookies(self) -> Dict[str, str]:
+        """从客户端 Cookie Jar 中提取会随请求发往商店域的 Cookie（最小集合）。"""
+        return self.collect_domain_cookies("store.steampowered.com")
 
     def fetch_owned_wishlist_snapshot(self) -> Optional[Dict[str, Any]]:
         """调用 ``dynamicstore/userdata`` 获取当前登录账号的商店数据摘要（用于登录校验）。

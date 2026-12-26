@@ -25,10 +25,25 @@ import httpx
 from rich.console import Console
 
 from steam_manager import __version__
-from steam_manager.auth.steam_guard import validate_shared_secret
+from steam_manager.auth.account_binder import (
+    DEFAULT_API_KEY_DOMAIN,
+    AccountBinder,
+    AccountBindError,
+)
+from steam_manager.auth.password_login import (
+    PasswordLoginError,
+    SteamPasswordLogin,
+    build_cookie_http_client,
+)
+from steam_manager.auth.steam_guard import SteamGuardError, validate_shared_secret
 from steam_manager.auth.vault import VaultError
-from steam_manager.auth.web_login import SteamWebLogin
-from steam_manager.cli.account_cmds import _parse_country, _parse_currency, validate_steam_id64
+from steam_manager.auth.web_login import SteamWebLogin, WebLoginError
+from steam_manager.cli.account_cmds import (
+    _parse_country,
+    _parse_currency,
+    _resolve_or_create_account,
+    validate_steam_id64,
+)
 from steam_manager.cli.context import AppContext
 from steam_manager.cli.login_web import LoginTarget, QrLoginOrchestrator, build_login_http_client
 from steam_manager.config import Config
@@ -196,6 +211,235 @@ class LoginController:
             return self.status()
 
 
+class PasswordLoginController:
+    """界面内的账号密码 + 令牌登录状态机（含授权自动发现与绑定）。
+
+    密码与令牌只通过请求体短暂进入内存，不写日志、不写入任务记录；
+    ``status`` / ``result`` 只暴露脱敏后的绑定摘要。
+    """
+
+    def __init__(self, config_path: Optional[Path]) -> None:
+        self._config_path = config_path
+        self._lock = threading.RLock()
+        self._code_event = threading.Event()
+        self._code_value: Optional[str] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._active = False
+        self._done = True
+        self._state = ""
+        self._needs_code = False
+        self._error: Optional[str] = None
+        self._result: Optional[Dict[str, Any]] = None
+
+    def status(self) -> Dict[str, Any]:
+        """当前密码登录会话状态。"""
+        with self._lock:
+            return {
+                "active": self._active,
+                "done": self._done,
+                "state": self._state,
+                "needs_code": self._needs_code,
+                "error": self._error,
+                "result": self._result,
+            }
+
+    def _set_state(self, message: str) -> None:
+        with self._lock:
+            self._state = message
+
+    def _provide_code(self, _session: Any) -> Optional[str]:
+        """等待用户在界面提交 5 位 Steam Guard 令牌/邮箱验证码。"""
+        with self._lock:
+            self._needs_code = True
+            self._state = "请输入 5 位 Steam Guard 令牌或邮箱验证码"
+            self._code_event.clear()
+        while not self._stop.is_set():
+            if self._code_event.wait(0.3):
+                with self._lock:
+                    code, self._code_value = self._code_value, None
+                    self._needs_code = False
+                    self._code_event.clear()
+                    return code
+        return None
+
+    def submit_code(self, code: str) -> Dict[str, Any]:
+        """提交验证码，唤醒等待中的登录线程。"""
+        clean = "".join(str(code).split()).upper()
+        if not clean:
+            raise ValueError("验证码不能为空")
+        with self._lock:
+            if not self._active:
+                raise RuntimeError("当前没有等待验证码的登录会话")
+            self._code_value = clean
+            self._code_event.set()
+        return self.status()
+
+    def stop(self) -> Dict[str, Any]:
+        """停止当前登录会话。"""
+        self._stop.set()
+        self._code_event.set()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
+                self._thread.join(timeout=3.0)
+        return self.status()
+
+    def start(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """校验并启动一次密码 + 令牌登录（后台线程执行）。"""
+        with self._lock:
+            if self._active:
+                raise RuntimeError("已有账号密码登录正在进行中，请先等待完成或停止")
+            label = str(body.get("label") or "").strip() or None
+            account_name = str(body.get("account_name") or "").strip()
+            password = str(body.get("password") or "")
+            guard_code = str(body.get("guard_code") or "").strip() or None
+            shared_secret = str(body.get("shared_secret") or "").strip() or None
+            auto_bind = bool(body.get("auto_bind", True))
+            create_api_key = bool(body.get("create_api_key", False))
+            api_key_domain = str(body.get("api_key_domain") or DEFAULT_API_KEY_DOMAIN).strip()
+            save_password = bool(body.get("save_password", False))
+            try:
+                timeout = float(body.get("timeout", 90.0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("timeout 必须是数字") from exc
+
+            if not password:
+                raise ValueError("请输入 Steam 密码")
+            if not label and not account_name:
+                raise ValueError("请提供账号别名（已有账号）或 Steam 登录名")
+            if shared_secret:
+                try:
+                    validate_shared_secret(shared_secret)
+                except SteamGuardError as exc:
+                    raise ValueError(str(exc)) from exc
+            if guard_code and len(guard_code) > 16:
+                raise ValueError("验证码格式不正确（应为 5 位令牌或邮箱验证码）")
+
+            self._stop = threading.Event()
+            self._code_event = threading.Event()
+            self._code_value = None
+            self._active = True
+            self._done = False
+            self._state = "正在发起 Steam 密码登录…"
+            self._needs_code = False
+            self._error = None
+            self._result = None
+            self._thread = threading.Thread(
+                target=self._run,
+                name="steam-password-login",
+                daemon=True,
+                args=(
+                    label,
+                    account_name,
+                    password,
+                    guard_code,
+                    shared_secret,
+                    auto_bind,
+                    create_api_key,
+                    api_key_domain,
+                    save_password,
+                    timeout,
+                ),
+            )
+            self._thread.start()
+            return self.status()
+
+    def _run(
+        self,
+        label: Optional[str],
+        account_name: str,
+        password: str,
+        guard_code: Optional[str],
+        shared_secret: Optional[str],
+        auto_bind: bool,
+        create_api_key: bool,
+        api_key_domain: str,
+        save_password: bool,
+        timeout: float,
+    ) -> None:
+        client: Optional[httpx.Client] = None
+        ctx: Optional[AppContext] = None
+        try:
+            ctx = self._quiet_ctx()
+            account_name = account_name or self._existing_login_name(ctx, label)
+            if not account_name:
+                raise ValueError("未能确定 Steam 登录名，请显式填写")
+            proxy = ctx.config.get("http.proxy") or None
+            http_timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
+            client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
+            login = SteamPasswordLogin(client)
+            result = login.login(
+                account_name,
+                password,
+                guard_code=guard_code,
+                shared_secret=shared_secret,
+                code_provider=self._provide_code,
+                on_state=self._set_state,
+                timeout=timeout,
+            )
+            if self._stop.is_set():
+                return
+            self._set_state("登录成功，正在自动获取并绑定账号信息…")
+            steam_id = validate_steam_id64(result.steam_id64)
+            account = _resolve_or_create_account(
+                ctx,
+                label=label,
+                steam_id64=steam_id,
+                account_name=result.account_name or account_name,
+                guard_enabled=bool(shared_secret or result.guard_type != "none"),
+            )
+            profile = AccountBinder(ctx, login).bind(
+                account.id,
+                steam_id64=steam_id,
+                account_name_hint=result.account_name or account_name,
+                cookies=result.cookies,
+                community_cookies=result.community_cookies,
+                access_token=result.access_token,
+                password=password if save_password else None,
+                shared_secret=shared_secret,
+                guard_enabled=bool(shared_secret or result.guard_type != "none"),
+                auto_bind=auto_bind,
+                create_api_key=create_api_key,
+                api_key_domain=api_key_domain,
+            )
+            self._result = profile.public_dict()
+            self._state = f"账号 [{profile.label}] 登录并绑定完成"
+        except (PasswordLoginError, WebLoginError, AccountBindError, ValueError, RuntimeError, OSError) as exc:
+            logger.warning("账号密码登录失败：%s", exc)
+            self._error = str(exc)
+            self._state = "登录失败"
+        except Exception as exc:  # noqa: BLE001 - 防御性兜底，避免状态永远停在等待中
+            logger.exception("账号密码登录异常")
+            self._error = str(exc) or type(exc).__name__
+            self._state = "登录失败"
+        finally:
+            with self._lock:
+                self._active = False
+                self._done = True
+                self._needs_code = False
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _quiet_ctx(self) -> AppContext:
+        quiet = Console(file=io.StringIO(), width=160, force_terminal=False, no_color=True, highlight=False)
+        return AppContext.create(self._config_path, console=quiet)
+
+    @staticmethod
+    def _existing_login_name(ctx: AppContext, label: Optional[str]) -> str:
+        if not label:
+            return ""
+        account = ctx.repos.accounts.get_by_label(label)
+        return account.account_name if account else ""
+
+
 class GuiServer(ThreadingHTTPServer):
     """带任务管理器 / 登录控制器 / 图片缓存 / 配置路径的 HTTP 服务器。"""
 
@@ -206,6 +450,7 @@ class GuiServer(ThreadingHTTPServer):
         self.config_path = Path(config_path) if config_path is not None else None
         self.jobs = JobManager(self.config_path)
         self.login = LoginController(self.config_path)
+        self.password_login = PasswordLoginController(self.config_path)
         self.images = ImageCache(self.config_path)
         self.store_proxy = StoreProxy(self.config_path)
         self.static_dir = STATIC_DIR
@@ -253,6 +498,10 @@ class GuiServer(ThreadingHTTPServer):
             self.login.stop()
             try:
                 self.login.status()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.password_login.stop()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -475,6 +724,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(job)
             return
+        if path == "/api/login/password/status":
+            self._send_json(self.server.password_login.status())
+            return
         if path == "/api/login/status":
             self._send_json(self.server.login.status())
             return
@@ -590,6 +842,39 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 with _quiet_context(self.server.config_path) as ctx:
                     result = gui_data.build_store_compare(ctx, appid, refresh=refresh)
                 self._send_json(result)
+                return
+            if path == "/api/login/password":
+                self._send_json(self.server.password_login.start(body))
+                return
+            if path == "/api/login/password/code":
+                self._send_json(self.server.password_login.submit_code(str(body.get("code") or "")))
+                return
+            if path == "/api/login/password/stop":
+                self._send_json(self.server.password_login.stop())
+                return
+            if path.startswith("/api/accounts/") and path.endswith("/auto-bind"):
+                label = unquote(path[len("/api/accounts/"):-len("/auto-bind")])
+                with _quiet_context(self.server.config_path) as ctx:
+                    account = ctx.repos.accounts.get_by_label(label)
+                    if account is None:
+                        self._error_json(404, f"未找到账号别名：[{label}]")
+                        return
+                    secrets = ctx.secrets.get(account.id)
+                    if not secrets.has_store_session():
+                        raise ValueError("该账号尚未保存商店 Cookie，请先登录")
+                    proxy = ctx.config.get("http.proxy") or None
+                    timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
+                    client = build_cookie_http_client(secrets.cookies or {}, proxy=str(proxy) if proxy else None, timeout=timeout)
+                    try:
+                        profile = AccountBinder(ctx, SteamPasswordLogin(client)).bind(
+                            account.id,
+                            auto_bind=True,
+                            create_api_key=bool(body.get("create_api_key")),
+                            api_key_domain=str(body.get("api_key_domain") or DEFAULT_API_KEY_DOMAIN),
+                        )
+                    finally:
+                        client.close()
+                self._send_json(profile.public_dict())
                 return
             if path == "/api/login/start":
                 labels = body.get("labels")

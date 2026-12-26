@@ -13,6 +13,7 @@
     modalOnClose: null,
     loginPoll: null,
     loginStatus: null,
+    passLoginPoll: null,
     store: { gatewayOrigin: '', url: '', appid: null, pageTitle: '', compare: null, compareLoading: false, compareRefreshing: false, compareError: '', history: [], histIndex: 0 },
     filters: {
       wishlist: { q: '', sort: 'default', onlyActions: false },
@@ -1211,21 +1212,25 @@
     var data = state.data.accounts;
     document.getElementById('topActions').innerHTML =
       '<button class="btn primary" id="accAdd">添加账号</button>' +
+      '<button class="btn" id="accPassLogin">账号密码登录</button>' +
       '<button class="btn" id="accLogin">扫码登录</button>' +
       '<button class="btn ghost" id="accRefresh">刷新</button>';
     document.getElementById('accAdd').onclick = openAddAccountModal;
+    document.getElementById('accPassLogin').onclick = function () { openPasswordLoginModal(null); };
     document.getElementById('accLogin').onclick = function () { openLoginModal(null); };
     document.getElementById('accRefresh').onclick = function () { loadPage('accounts'); };
     document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号';
 
     if (!data.accounts.length) {
       document.getElementById('page').innerHTML =
-        '<div class="empty"><h3>还没有 Steam 账号</h3><p>先点“添加账号”填写别名、SteamID64、钱包地区与货币；<br>添加后点“扫码登录”保存商店 Cookie（愿望单增删、家庭组共享游戏都需要它）。</p><button class="btn primary" id="accEmptyAdd">添加账号</button></div>';
+        '<div class="empty"><h3>还没有 Steam 账号</h3><p>先点“添加账号”填写别名、SteamID64、钱包地区与货币；<br>也可以直接用“账号密码登录”登录并自动绑定 SteamID、客户端登录名、钱包地区/货币与 Web API Key。</p><button class="btn primary" id="accEmptyAdd">添加账号</button></div>';
       document.getElementById('accEmptyAdd').onclick = openAddAccountModal;
       return;
     }
     var rows = data.accounts.map(function (a) {
-      var loginBtn = '<button class="btn small" data-login="' + esc(a.label) + '">扫码登录</button>';
+      var loginBtn = '<button class="btn small" data-login="' + esc(a.label) + '">扫码登录</button>' +
+        '<button class="btn small" data-pass-login="' + esc(a.label) + '">密码登录</button>' +
+        '<button class="btn ghost small" data-autobind="' + esc(a.label) + '">自动绑定</button>';
       var toggleBtn = '<button class="btn ghost small" data-toggle="' + esc(a.label) + '" data-enabled="' + (a.enabled ? '1' : '0') + '">' + (a.enabled ? '停用' : '启用') + '</button>';
       var delBtn = '<button class="btn danger small" data-del="' + esc(a.label) + '">移除</button>';
       var guardChip = a.guard_enabled
@@ -1245,6 +1250,12 @@
 
     $$('[data-login]').forEach(function (btn) {
       btn.addEventListener('click', function () { openLoginModal([btn.dataset.login]); });
+    });
+    $$('[data-pass-login]').forEach(function (btn) {
+      btn.addEventListener('click', function () { openPasswordLoginModal(btn.dataset.passLogin); });
+    });
+    $$('[data-autobind]').forEach(function (btn) {
+      btn.addEventListener('click', function () { openAutoBindModal(btn.dataset.autobind); });
     });
     $$('[data-toggle]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -1293,7 +1304,7 @@
       '</div>' +
       '<div class="field"><label>Steam Guard shared_secret（可选，填了切换账号可自动生成 5 位令牌）</label><input class="input" id="accSecret" placeholder="base64 或十六进制"></div>' +
       '<div class="field"><label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="accGuard" style="accent-color:#66c0f4"> 该账号启用了 Steam Guard（未填 shared_secret 时切换需在 Steam 窗口手动验证）</label></div>' +
-      '<div class="muted small" style="line-height:1.8">添加后到账号列表点“扫码登录”保存商店 Cookie：愿望单增删、Steam 家庭组共享游戏都依赖它。</div>' +
+      '<div class="muted small" style="line-height:1.8">添加后用“账号密码登录”或“扫码登录”获取商店 Cookie：愿望单增删、家庭组共享游戏与 Web API Key 自动绑定都依赖它。</div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="accSubmit">添加账号</button></div>',
       { wide: false }
@@ -1422,6 +1433,187 @@
       }).catch(function (err) { toast(err.message, 'error'); });
     };
     startLoginPoll();
+  }
+
+  /* ------------------------------------------------------------ 账号密码 + 令牌登录 */
+  function stopPassLoginPoll() {
+    if (state.passLoginPoll) { clearInterval(state.passLoginPoll); state.passLoginPoll = null; }
+  }
+
+  function openPasswordLoginModal(preselected) {
+    api('/api/login/password/status').then(function (st) {
+      if (st.active || st.result || st.error) { showPasswordLoginStatus(st); }
+      else { showPasswordLoginForm(preselected || ''); }
+    }).catch(function (err) { toast(err.message, 'error'); });
+  }
+
+  function showPasswordLoginForm(preselected) {
+    stopPassLoginPoll();
+    var accounts = (state.data.accounts && state.data.accounts.accounts) || [];
+    var options = '<option value="">（新建账号 / 按登录名匹配）</option>' + accounts.map(function (a) {
+      return '<option value="' + esc(a.label) + '"' + (a.label === preselected ? ' selected' : '') + '>' +
+        esc(a.label) + (a.account_name ? '（' + esc(a.account_name) + '）' : '') + '</option>';
+    }).join('');
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' +
+      '<div class="login-tabs"><button class="login-tab" id="tabQr">扫码登录</button><button class="login-tab active" id="tabPass">账号密码 + 令牌</button></div>' +
+      '<button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      '<div class="muted small" style="line-height:1.85;margin-bottom:12px">使用 Steam 账号密码与手机令牌/邮箱验证码登录；已配置 shared_secret 时自动生成 5 位令牌。密码仅通过本机内存发给 Steam，不会写入日志。</div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label>绑定账号别名（已有账号可直接复用，或新建）</label><select class="input" id="passLabel">' + options + '</select></div>' +
+      '<div class="field"><label>Steam 登录名（已有账号可留空，自动复用）</label><input class="input" id="passName" placeholder="与 Steam 客户端 AccountName 一致" autocomplete="username"></div>' +
+      '</div>' +
+      '<div class="field-row">' +
+      '<div class="field"><label>Steam 密码 *</label><input class="input" id="passPwd" type="password" placeholder="输入密码" autocomplete="current-password"></div>' +
+      '<div class="field"><label>Steam Guard 5 位令牌 / 邮箱验证码（可留空）</label><input class="input" id="passCode" placeholder="已配 shared_secret 会自动生成"></div>' +
+      '</div>' +
+      '<div class="field"><label>Steam Guard shared_secret（可选，base64；用于自动生成令牌）</label><input class="input" id="passSecret" type="password" placeholder="留空则使用已保存的密钥或等待输入验证码"></div>' +
+      '<label class="login-consent"><input type="checkbox" id="passAutoBind" checked>' +
+      '<span><b>授权自动获取并绑定账号信息</b>：登录成功后自动读取 Steam 客户端登录名、SteamID64、钱包地区/货币、Web API Key，并加密保存商店会话 Cookie。</span></label>' +
+      '<label class="login-consent"><input type="checkbox" id="passCreateKey">' +
+      '<span>额外授权：若该账号尚未注册 Web API Key，自动创建并绑定（默认不创建，仅读取已有 Key）。</span></label>' +
+      '<label class="login-consent"><input type="checkbox" id="passSavePwd">' +
+      '<span>加密保存密码到本机凭据仓库（默认不保存，仅本次登录使用）。</span></label>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="passStartBtn">开始登录并绑定</button></div>'
+    );
+    document.getElementById('tabQr').onclick = function () { stopPassLoginPoll(); openLoginModal(null); };
+    document.getElementById('passStartBtn').onclick = function () {
+      var body = {
+        label: document.getElementById('passLabel').value,
+        account_name: document.getElementById('passName').value.trim(),
+        password: document.getElementById('passPwd').value,
+        guard_code: document.getElementById('passCode').value.trim(),
+        shared_secret: document.getElementById('passSecret').value.trim(),
+        auto_bind: document.getElementById('passAutoBind').checked,
+        create_api_key: document.getElementById('passCreateKey').checked,
+        save_password: document.getElementById('passSavePwd').checked
+      };
+      if (!body.password) { toast('请输入 Steam 密码', 'warn'); return; }
+      api('/api/login/password', { method: 'POST', body: body }).then(function (st) {
+        showPasswordLoginStatus(st);
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+  }
+
+  function renderPasswordLoginStatus(st) {
+    var badge = document.getElementById('passBadge');
+    if (badge) {
+      badge.className = 'job-status ' + (st.active ? 'running' : (st.result ? 'success' : 'failed'));
+      badge.textContent = st.active ? '登录中' : (st.result ? '已完成' : '未成功');
+    }
+    var msg = document.getElementById('passState');
+    if (msg) msg.textContent = st.state || (st.active ? '正在处理…' : '');
+    var codeRow = document.getElementById('passCodeRow');
+    if (codeRow) codeRow.style.display = st.active && st.needs_code ? 'flex' : 'none';
+    var result = document.getElementById('passResult');
+    if (result) {
+      if (st.result) {
+        var r = st.result;
+        var lines = [
+          ['账号别名', r.label],
+          ['SteamID64', r.steam_id64],
+          ['客户端登录名', r.account_name || '-'],
+          ['钱包地区 / 货币', ((r.wallet_country || '').toUpperCase() || '-') + ' / ' + (r.wallet_currency || '-')],
+          ['商店 Cookie', r.has_cookie ? '已保存' : '未保存'],
+          ['Web API Key', r.has_web_api_key ? ('已绑定' + (r.api_key_created ? '（本次自动创建）' : '')) : '未获取']
+        ];
+        result.innerHTML = '<div><b>自动绑定结果</b></div>' + lines.map(function (pair) {
+          return '<div><span class="k">' + esc(pair[0]) + '</span><span class="v">' + esc(pair[1]) + '</span></div>';
+        }).join('') + (r.warnings || []).map(function (w) {
+          return '<div class="muted small" style="margin-top:4px">· ' + esc(w) + '</div>';
+        }).join('');
+      } else if (st.error) {
+        result.innerHTML = '<div style="color:#ff9b9b">登录失败：' + esc(st.error) + '</div>' +
+          '<div class="muted small">请检查密码/验证码、代理设置，或改用“扫码登录”。</div>';
+      } else {
+        result.innerHTML = '';
+      }
+    }
+    var stopBtn = document.getElementById('passStopBtn');
+    if (stopBtn) stopBtn.style.display = st.active ? '' : 'none';
+  }
+
+  function showPasswordLoginStatus(st) {
+    stopPassLoginPoll();
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">Steam 账号密码登录</h3><span class="job-status running" id="passBadge">登录中</span><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      '<div id="passState" style="line-height:1.9;color:#c7d5e0">' + esc(st.state || '') + '</div>' +
+      '<div class="login-code-row" id="passCodeRow" style="display:none">' +
+      '<input class="input" id="passGuardCode" placeholder="输入 5 位 Steam Guard 令牌或邮箱验证码">' +
+      '<button class="btn primary" id="passSubmitCode">提交验证码</button></div>' +
+      '<div class="login-result" id="passResult"></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn ghost" id="passStopBtn">停止登录</button><button class="btn primary" data-close>关闭</button></div>'
+    );
+    renderPasswordLoginStatus(st);
+    document.getElementById('passSubmitCode').onclick = function () {
+      var code = document.getElementById('passGuardCode').value.trim();
+      if (!code) { toast('请输入验证码', 'warn'); return; }
+      api('/api/login/password/code', { method: 'POST', body: { code: code } }).then(function (r) {
+        document.getElementById('passGuardCode').value = '';
+        renderPasswordLoginStatus(r);
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+    document.getElementById('passStopBtn').onclick = function () {
+      api('/api/login/password/stop', { method: 'POST', body: {} }).then(function (r) {
+        renderPasswordLoginStatus(r);
+        toast('已停止登录', 'info');
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+    if (st.active) {
+      state.passLoginPoll = setInterval(function () {
+        api('/api/login/password/status').then(function (cur) {
+          renderPasswordLoginStatus(cur);
+          if (!cur.active) {
+            stopPassLoginPoll();
+            if (cur.result) toast('登录并绑定成功：' + cur.result.label, 'success');
+            else if (cur.error) toast('登录失败：' + cur.error, 'error');
+            if (state.page === 'accounts') loadPage('accounts', { silent: true });
+          }
+        }).catch(function () { /* 忽略瞬时错误 */ });
+      }, 1200);
+    } else if (st.result) {
+      toast('登录并绑定成功：' + st.result.label, 'success');
+      if (state.page === 'accounts') loadPage('accounts', { silent: true });
+    }
+  }
+
+  function openAutoBindModal(label) {
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">自动绑定账号信息</h3><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body">' +
+      '<div class="muted small" style="line-height:1.85">使用账号 [' + esc(label) + '] 已保存的商店 Cookie 重新获取 Steam 客户端登录名、SteamID64、钱包地区/货币与 Web API Key，并更新本地绑定。</div>' +
+      '<label class="login-consent"><input type="checkbox" id="bindCreateKey">' +
+      '<span>额外授权：若该账号尚未注册 Web API Key，自动创建并绑定。</span></label>' +
+      '<div class="login-result" id="bindResult"></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="bindSubmit">开始自动绑定</button></div>'
+    );
+    document.getElementById('bindSubmit').onclick = function () {
+      var btn = document.getElementById('bindSubmit');
+      btn.disabled = true;
+      document.getElementById('bindResult').textContent = '正在读取 Steam 信息…';
+      api('/api/accounts/' + encodeURIComponent(label) + '/auto-bind', {
+        method: 'POST',
+        body: { create_api_key: document.getElementById('bindCreateKey').checked }
+      }).then(function (r) {
+        document.getElementById('bindResult').innerHTML =
+          '<div><b>绑定完成</b></div>' +
+          '<div><span class="k">SteamID64</span><span class="v">' + esc(r.steam_id64) + '</span></div>' +
+          '<div><span class="k">客户端登录名</span><span class="v">' + esc(r.account_name || '-') + '</span></div>' +
+          '<div><span class="k">钱包</span><span class="v">' + esc(((r.wallet_country || '').toUpperCase() || '-') + ' / ' + (r.wallet_currency || '-')) + '</span></div>' +
+          '<div><span class="k">Web API Key</span><span class="v">' + esc(r.has_web_api_key ? '已绑定' : '未获取') + '</span></div>' +
+          (r.warnings || []).map(function (w) { return '<div class="muted small">· ' + esc(w) + '</div>'; }).join('');
+        toast('账号 [' + label + '] 自动绑定完成', 'success');
+        loadPage('accounts', { silent: true });
+      }).catch(function (err) {
+        document.getElementById('bindResult').textContent = '自动绑定失败：' + err.message;
+        toast(err.message, 'error');
+      }).finally(function () { btn.disabled = false; });
+    };
   }
 
   /* ------------------------------------------------------------ 汇率 */

@@ -31,7 +31,10 @@ steam-manager/
 │   │   ├── vault.py            # Fernet 凭据加密（vault.key / 环境变量）
 │   │   ├── secrets.py          # 明文 AccountSecrets <-> 密文 DAO
 │   │   ├── steam_guard.py      # steam-totp 等价 TOTP 实现
-│   │   └── session.py          # 商店 Cookie 解析/校验（JSON/Netscape/字符串）
+│   │   ├── session.py          # 商店 Cookie 解析/校验（JSON/Netscape/字符串）
+│   │   ├── web_login.py        # 扫码登录（BeginAuthSessionViaQR → finalizelogin）
+│   │   ├── password_login.py   # 账号密码 + 令牌/邮箱码登录（RSA + IAuthenticationService）
+│   │   └── account_binder.py   # 获授权后自动发现并绑定客户端登录名/SteamID/钱包/Web API Key
 │   ├── steam_api/
 │   │   ├── errors.py           # 领域异常（可重试/认证/私密/解析）
 │   │   ├── ratelimit.py        # ★ with_retry 限速 + 指数退避装饰器
@@ -60,7 +63,7 @@ steam-manager/
 │   │   ├── steamconfig.py      # config.vdf：关闭“始终显示账号选择器”（保证自动登录）
 │   │   └── launcher.py         # 切换 + 等待登录 + Guard + 启动编排
 │   ├── gui/                    # 可视化界面（本地网页版，Steam 风格）
-│   │   ├── server.py           # ThreadingHTTPServer：/api/* 路由、静态页面、图片代理、扫码登录控制、商店网关入口
+│   │   ├── server.py           # ThreadingHTTPServer：/api/* 路由、静态页面、图片代理、扫码/密码登录控制、自动绑定、商店网关入口
 │   │   ├── data.py             # 愿望单/游戏库/账号/汇率/配置/商店搜索/游戏比价的汇总数据（前端 JSON）
 │   │   ├── images.py           # Steam 游戏图片解析与缓存（旧版 CDN → 动态 store_item_assets → appdetails）
 │   │   ├── store_proxy.py      # Steam 商店页抓取/改写（base、路由与中转补丁、Cookie 透传）与接口中转（保留 x-eresult）
@@ -71,7 +74,7 @@ steam-manager/
 │   │   ├── main.py             # 根命令与子命令注册
 │   │   ├── context.py          # 运行时依赖装配
 │   │   ├── ui.py               # 控制台、表格、交互选择、价格格式化
-│   │   ├── account_cmds.py     # account add/list/remove/set-cookie/login
+│   │   ├── account_cmds.py     # account add/list/remove/set-cookie/login/login-password/auto-bind
 │   │   ├── wishlist_cmds.py    # wishlist sync/report
 │   │   ├── library_cmds.py     # library scan/list（扫描后自动补全中文名）
 │   │   ├── rates_cmds.py       # rates refresh/show（手动刷新/离线查看汇率）
@@ -194,6 +197,38 @@ sessionid=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; steamLoginSecure=eyJ...
 
 **获取 shared_secret**：来自该账号的 Steam 令牌导出（如 Android 上的 maFile/令牌导出文件中的 `shared_secret`）。同时兼容 base64（maFile 原始形式，可缺省 `=`）与十六进制（部分第三方导出工具，32 位及以上偶数长度）两种格式，程序内部统一转为字节后生成 TOTP。请只管理你本人拥有的账号。
 
+### 账号密码 + 令牌登录与自动绑定（v0.5.0 新增）
+
+除扫码登录外，还可以用 **Steam 登录名 + 密码 + 令牌/邮箱码** 登录；**在你明确授权后**，登录成功会自动获取并绑定以下信息，无需再手工逐项填写：
+
+| 自动获取项 | 来源 |
+|---|---|
+| Steam 客户端登录名 | 本机 `Steam/config/loginusers.vdf` 按 SteamID64 匹配的 `AccountName`（与客户端切号所需名称完全一致）；未找到时回退登录响应里的 `account_name` |
+| SteamID64 | `BeginAuthSessionViaCredentials` / `jwt/finalizelogin` 返回的 `steamID` |
+| 钱包地区 / 货币 | `store.steampowered.com/api/getfundwalletinfo`（登录态 Cookie）；接口不可用时从 `steamCountry` Cookie 兜底地区 |
+| Steam Web API Key | 读取 `steamcommunity.com/dev/apikey` 上已注册的 Key；**仅当你另行勾选/传入 `--create-api-key` 且账号尚未注册时**才调用 `/dev/registerkey` 创建 |
+| 商店 / 社区 Cookie、access_token | `jwt/finalizelogin` + 各域 `settoken`，加密写入本机凭据仓库 |
+
+```powershell
+# 已有账号：用别名复用登录名；密码交互输入不回显；自动绑定上述全部信息
+steam-manager account login-password --label main --auto-bind
+
+# 新建账号：提供登录名与密码（省略 --password 时交互隐藏输入）
+steam-manager account login-password --label alt --account-name my_login --auto-bind
+
+# 已配置 shared_secret 时自动生成 5 位手机令牌；否则提示输入令牌/邮箱码，或等待手机确认
+steam-manager account login-password --label main --auto-bind --create-api-key
+
+# 仅用已保存的商店 Cookie 重新自动发现并绑定（无需密码）
+steam-manager account auto-bind main
+```
+
+可选开关：`--guard-code`（直接提供验证码）、`--shared-secret`（自动 TOTP）、`--save-password`（默认不保存密码）、`--no-auto-bind`（只保存 Cookie）、`--create-api-key`（授权自动创建 Web API Key）、`--api-key-domain`、`--timeout`。
+
+界面入口：账号页点 **「账号密码登录」** → 填写账号别名/登录名/密码与可选令牌 → 勾选授权项 → 开始登录；需要验证码时页面会提示输入并提交。每行账号另有 **「密码登录」** 与 **「自动绑定」** 快捷按钮。
+
+> 安全说明：密码经 Steam RSA 公钥加密后传输，仅短暂驻留内存；默认不保存密码，令牌与 JWT 绝不写日志或出现在返回结果中；自动创建 Web API Key 需单独授权（默认关闭）。仅用于登录你本人拥有的账号。
+
 ---
 
 ## 命令参考
@@ -206,6 +241,9 @@ steam-manager [--config PATH] [-v] <command>
   account list       列出账号、凭据状态、愿望单/游戏库缓存计数
   account remove     移除账号（级联删除凭据/缓存；审计日志保留）
   account set-cookie 更新商店 Cookie（可选 --access-token）
+  account login      扫码登录获取商店 Cookie（本地网页展示二维码，手机令牌确认）
+  account login-password  账号密码 + 令牌/邮箱码登录，授权后自动获取并绑定客户端登录名/SteamID/钱包/Web API Key
+  account auto-bind  用已保存的商店 Cookie 重新自动发现并绑定账号信息
 
 功能一：愿望单
   wishlist sync [--dry-run] [--account LABEL ...] [--refresh-rates]
@@ -227,7 +265,7 @@ steam-manager [--config PATH] [-v] <command>
   gui [--port 8765] [--no-browser]   # 启动本地可视化界面（浏览器访问 http://127.0.0.1:8765）
 
 交互菜单（便携版）
-  menu               打开中文交互菜单（13 项：帮助/添加账号/账号列表/扫码登录/预览比价/更新汇率/查看报告/执行增删/扫描游戏库/搜索游戏/启动游戏/使用说明/打开可视化界面）
+  menu               打开中文交互菜单（14 项：帮助/添加账号/账号列表/扫码登录/预览比价/更新汇率/查看报告/执行增删/扫描游戏库/搜索游戏/启动游戏/使用说明/打开可视化界面/账号密码+令牌登录）
 
 配置
   config set <key> <value>
@@ -256,7 +294,7 @@ steam-manager gui --no-browser    # 只启动服务，自己打开浏览器访�
 | 愿望单汇总 | Steam 愿望单风格列表：每款游戏显示封面图、中文名/英文名、**各账号钱包地区的本地价格与折合人民币**；绿色标记最低价，`目标` 标记差价在容差内的低价区账号，`已加愿望单` 表示当前在哪些账号愿望单中；直接列出每款游戏的计划增删（＋添加/－移除某账号）。支持搜索（游戏名/英文名/AppID/账号）、排序、只看待操作；点卡片看详情（大图、价格表、计划理由）；支持“从愿望单移除”（从所有账号移除，需确认）。“扫描并比价”= DRY-RUN 只刷新数据与计划；“执行增删”= 真正调用 Steam 接口（需输入 YES 确认）。 |
 | 游戏库 | Steam 库封面墙：竖版封面 + 游戏名；卡片底部直接标出**来源账号**（绿色＝直接拥有账号；黄色＝家庭共享及实际拥有者）。可按账号、直接拥有/仅家庭共享筛选与搜索。点卡片弹出详情（大图、直接拥有账号、家庭库可见账号及各自来源拥有者）与**启动候选列表**：按「直接拥有 > 家庭库」规则只列出可启动的账号，每个账号一个“启动游戏”按钮，点击后确认并启动（与 CLI `launch` 同一套切换/回滚/Guard/自动提权逻辑）。 |
 | Steam 商店 | **直接嵌入真实的 Steam 商店页面**（`store.steampowered.com`，免登录匿名浏览，游戏页里的展示截图/视频轮播、评测区、购买区、DLC 与新闻等完整渲染），带地址/搜索栏（输入游戏名、AppID 或商店链接回车；支持 `#store?appid=5660540` 深链）、后退/前进/首页、新标签打开。**右侧“比价 & 愿望单”面板会自动识别当前浏览的游戏页**（包含在商店页内点进其它游戏/资料片）：显示该游戏在各账号钱包地区的本地价格与折合人民币、最低价、目标低价区账号、当前在哪些账号愿望单中；“查询/刷新各区价格”实时抓取所有账号地区报价；“加入愿望单（自动低价区）”会先确认再真正调用 Steam 接口把游戏写入最低价（含容差内）账号的愿望单。下方“我的愿望单”卡片显示总数/待添加/待移除并可跳到愿望单汇总。 |
-| 账号 | 添加账号（别名/SteamID64/登录名/钱包地区货币/Guard/API Key/shared_secret）、启停、移除（需输入 YES）；**扫码登录**内嵌在页面里：勾选账号 → 显示二维码 → 手机 Steam 令牌扫码确认，逐个账号自动切换，成功后自动刷新 Cookie 状态。 |
+| 账号 | 添加账号（别名/SteamID64/登录名/钱包地区货币/Guard/API Key/shared_secret）、启停、移除（需输入 YES）；**两种登录方式**：① **扫码登录**（勾选账号 → 显示二维码 → 手机 Steam 令牌扫码确认，逐个账号自动切换）；② **账号密码 + 令牌登录**（填写登录名/密码/可选令牌或 shared_secret，勾选授权后自动获取并绑定 Steam 客户端登录名、SteamID64、钱包地区/货币与 Web API Key，需要验证码时页面可随时提交）。每行还提供「自动绑定」按钮复用已保存 Cookie 重新发现绑定信息；成功后自动刷新 Cookie 状态。 |
 | 汇率 | 查看当前生效汇率（来源/日期/是否历史缓存），一键“立即刷新汇率”（联网刷新 + 重算已有报价）。 |
 | 设置 | 修改 HTTP 代理、愿望单容差、Steam 安装目录；查看版本、配置路径、数据目录与限速参数。 |
 
@@ -519,7 +557,7 @@ packaging/
 ```
 
 - 重新构建：`.venv\Scripts\python.exe -m pip install pyinstaller` → `packaging\build_exe.cmd` → `.venv\Scripts\python.exe -X utf8 packaging\assemble_dist.py`（`build_exe.cmd` 已通过 `--add-data "steam_manager\gui\static;steam_manager\gui\static"` 把前端静态文件（含 `favicon.svg` / `favicon.ico`）打进包内，并用 `--icon` 把 `packaging\app.ico` 写入 exe 图标；旧目录正被占用时可用 `--distpath` 构建到别处并通过环境变量 `STEAM_MANAGER_DIST_DIR` 告诉 `assemble_dist.py`）。
-- 产物：`dist/steam-manager/`（exe + `_internal` + 使用说明 + `开始使用.cmd` + `命令行菜单.cmd` + `config.example.yaml` + 完整 README）、`dist/steam-manager-v0.4.0-win64.zip`、`dist/steam-manager-v0.4.0-source.zip`（不含本地数据、报告、虚拟环境）。
+- 产物：`dist/steam-manager/`（exe + `_internal` + 使用说明 + `开始使用.cmd` + `命令行菜单.cmd` + `config.example.yaml` + 完整 README）、`dist/steam-manager-v0.5.0-win64.zip`、`dist/steam-manager-v0.5.0-source.zip`（不含本地数据、报告、虚拟环境）。
 - 中文 Windows 控制台默认 GBK，打包后的 exe 默认会以 gbk 编码 stdout 导致 rich 输出 `✓`/`•` 时抛 `UnicodeEncodeError`。入口 `main()` 的 `_ensure_utf8_stdio()` 会把 stdout/stderr 重配为 UTF-8（`errors="replace"`）并把控制台代码页切到 65001；`开始使用.cmd`/`命令行菜单.cmd` 保持纯 ASCII，界面显示全部由 Python 实现（`gui` 的静态页 / `menu` 的参数编辑），避免批处理文件在 GBK 控制台下解析中文出错。
 - 菜单位于 `steam_manager/cli/menu.py`，各菜单项通过子进程调用本程序的对应子命令；`tests/test_cli_menu.py` 用注入的 `input_fn`/`run_fn` 覆盖了添加账号参数拼装、真正增删的 YES 确认、预览/报告/登录/搜索及 EOF 退出。
 - 分发目录是干净的用户态：账号、Cookie、vault.key、数据库都在用户目录 `~/.steam-manager/`（可用环境变量 `STEAM_MANAGER_HOME` 重定向），不会进入压缩包。
@@ -530,7 +568,7 @@ packaging/
 
 - **限速重试装饰器**：`steam_manager/steam_api/ratelimit.py::with_retry`。可用于普通函数与方法（读取 `self.retry_policy` 或全局默认策略）；首次尝试前随机延迟 `[min_delay, max_delay]`，仅对 `SteamTransientError` / `httpx` 网络异常重试，第 n 次重试前等待 `min(backoff_base * 2^(n-1) + jitter, max_backoff)`。`HttpJsonClient` 的 `get_json/post_json/post_form` 全部被该装饰器包裹，并将 HTTP 状态映射为领域异常（429/408/5xx → 可重试；401/403 → `SteamAuthError`；非 JSON 响应 → 可重试）。
 - **比价器为纯函数**：`wishlist/comparator.py` 不访问数据库/网络，全部金额转换为“分”做整数比较，边界（差价恰好 1.00、并列最低、锁区、汇率缺失、缺少报价、负容差）均有单测覆盖。
-- **测试**：`tests/` 共 224 个用例，覆盖限速重试、HTTP 客户端、Steam 接口解析与回退（含批量报价缺币种/新锁区字段、wishlistdata 不可用记忆）、汇率反推/降级/按日缓存与地区→货币推断、`rates refresh/show` 命令、VDF 读写与转义、loginusers 备份回滚与轮转（含新版 `AutoLogin` 格式读写/多标记按 `timestamp` 决胜/混合格式切换）、`config.vdf` 的 `AlwaysShowUserChooser` 关闭（单值替换/备份/已为 0 或缺失时不动/写入失败中止并回滚）、Steam Guard TOTP（与独立参考实现对照，兼容 base64 与十六进制密钥）、Fernet 加密与 Cookie 解析、Steam 家庭组接口（`access_token` 提取、成员/非成员/鉴权失败/解析异常）、家庭库三阶段（阶段 C 过滤 `exclude_reason`/排除黑名单/自动发现同组关系/失败保留旧记录、阶段 A 推算不覆盖高优先级来源）、中文名补全与分批、中文别名搜索与同名游戏展示、管理员权限检测与 UAC 提权重入（`RUNASADMIN` 标志、更高权限 Steam 进程、用户取消/系统错误/子进程退出码透传、CLI 重入参数与失败提示、WinError 740 快速失败）、归属判定、启动器完整切换/回滚/Guard 不阻塞/注册表与登录标记不一致触发切换、愿望单端到端同步（dry-run、真实执行、认证失败、汇率缺失、汇率更新后缓存报价重算）、Steam 扫码登录协议（Begin/Poll/Finalize、settoken 表单落地与父域 Cookie 优先收集）与授权页编排、CLI 冒烟与 search/launch 交互（家庭库提示、多候选选择、`--account` 校验、模糊名选择）、交互菜单（`steam-manager menu` 的 13 项参数拼装、YES 确认、EOF 退出）与 Windows 控制台 UTF-8 初始化；**可视化界面后端**覆盖静态页与健康检查（含新品牌名、favicon 与 exe 图标文件校验）、愿望单汇总（中文名/各区本地价与 CNY/最低价与目标账号/计划增删/图片地址）、游戏库汇总（来源账号/家庭库拥有者/启动候选优先级）、账号凭据状态脱敏、汇率与配置读写校验、账号添加/启停/删除、商店搜索别名扩展与本地化名、后台任务（愿望单扫描 dry-run、执行增删、商店加入愿望单自动写入最低价账号并跳过已存在、锁区失败提示、从愿望单移除、启动游戏直接/家庭库/越权拒绝/UAC 提权、汇率刷新重算）、任务并发互斥（409）与日志保留、扫码登录状态校验；**图片解析与商店嵌入**覆盖动态 assets 映射/旧 CDN 优先/磁盘缓存/appdetails 兜底/非图片响应拒绝/缺失记忆、商店 URL 与中转 URL 白名单（非法 token 拒绝）、HTML 改写（base、路由改写为中转本地绝对地址、中转补丁、绝对地址嵌入脚本、去 CSP，保留已有 base 时不重复注入）、Cookie 属性清洗、**独立端口商店网关**（按真实路径 `/app/<id>/` 代理、Cookie 转发、不回传拦截嵌入头、Set-Cookie、POST 表单转发、网关错误页、网关本地提供嵌入脚本且包含 postMessage 通知、`/api/store/gateway` 返回网关地址、旧 token 路由已移除）、**接口中转**（GET/POST 转发与 `x-eresult` / `x-error_message` 响应头回传、请求头透传、域名白名单）与 `StoreProxy.relay` 响应头提取、商店比价接口（缓存读取与实时刷新入库）。已在 Python 3.9.6 与 3.13.14 下全部通过。
+- **测试**：`tests/` 共 237 个用例，覆盖限速重试、HTTP 客户端、Steam 接口解析与回退（含批量报价缺币种/新锁区字段、wishlistdata 不可用记忆）、汇率反推/降级/按日缓存与地区→货币推断、`rates refresh/show` 命令、VDF 读写与转义、loginusers 备份回滚与轮转（含新版 `AutoLogin` 格式读写/多标记按 `timestamp` 决胜/混合格式切换）、`config.vdf` 的 `AlwaysShowUserChooser` 关闭（单值替换/备份/已为 0 或缺失时不动/写入失败中止并回滚）、Steam Guard TOTP（与独立参考实现对照，兼容 base64 与十六进制密钥）、Fernet 加密与 Cookie 解析、Steam 家庭组接口（`access_token` 提取、成员/非成员/鉴权失败/解析异常）、家庭库三阶段（阶段 C 过滤 `exclude_reason`/排除黑名单/自动发现同组关系/失败保留旧记录、阶段 A 推算不覆盖高优先级来源）、中文名补全与分批、中文别名搜索与同名游戏展示、管理员权限检测与 UAC 提权重入（`RUNASADMIN` 标志、更高权限 Steam 进程、用户取消/系统错误/子进程退出码透传、CLI 重入参数与失败提示、WinError 740 快速失败）、归属判定、启动器完整切换/回滚/Guard 不阻塞/注册表与登录标记不一致触发切换、愿望单端到端同步（dry-run、真实执行、认证失败、汇率缺失、汇率更新后缓存报价重算）、Steam 扫码登录协议（Begin/Poll/Finalize、settoken 表单落地与父域 Cookie 优先收集）与授权页编排、CLI 冒烟与 search/launch 交互（家庭库提示、多候选选择、`--account` 校验、模糊名选择）、交互菜单（`steam-manager menu` 的 14 项参数拼装、YES 确认、EOF 退出）、**账号密码 + 令牌登录与自动绑定**（RSA PKCS#1 v1.5 加密、BeginAuthSessionViaCredentials、x-eresult 错误码映射、手机令牌/邮箱码/确认轮询、商店与社区域 Cookie 落地、钱包与 Web API Key 提取/自动注册、从 `loginusers.vdf` 匹配客户端登录名、CLI 与 GUI 接口及脱敏）与 Windows 控制台 UTF-8 初始化；**可视化界面后端**覆盖静态页与健康检查（含新品牌名、favicon 与 exe 图标文件校验）、愿望单汇总（中文名/各区本地价与 CNY/最低价与目标账号/计划增删/图片地址）、游戏库汇总（来源账号/家庭库拥有者/启动候选优先级）、账号凭据状态脱敏、汇率与配置读写校验、账号添加/启停/删除、商店搜索别名扩展与本地化名、后台任务（愿望单扫描 dry-run、执行增删、商店加入愿望单自动写入最低价账号并跳过已存在、锁区失败提示、从愿望单移除、启动游戏直接/家庭库/越权拒绝/UAC 提权、汇率刷新重算）、任务并发互斥（409）与日志保留、扫码登录状态校验；**图片解析与商店嵌入**覆盖动态 assets 映射/旧 CDN 优先/磁盘缓存/appdetails 兜底/非图片响应拒绝/缺失记忆、商店 URL 与中转 URL 白名单（非法 token 拒绝）、HTML 改写（base、路由改写为中转本地绝对地址、中转补丁、绝对地址嵌入脚本、去 CSP，保留已有 base 时不重复注入）、Cookie 属性清洗、**独立端口商店网关**（按真实路径 `/app/<id>/` 代理、Cookie 转发、不回传拦截嵌入头、Set-Cookie、POST 表单转发、网关错误页、网关本地提供嵌入脚本且包含 postMessage 通知、`/api/store/gateway` 返回网关地址、旧 token 路由已移除）、**接口中转**（GET/POST 转发与 `x-eresult` / `x-error_message` 响应头回传、请求头透传、域名白名单）与 `StoreProxy.relay` 响应头提取、商店比价接口（缓存读取与实时刷新入库）。已在 Python 3.9.6 与 3.13.14 下全部通过。
 - **扩展建议**：可增加 `account update` 命令修改地区/登录名（当前需 remove 后重建）；可将愿望单写操作改为官方 `IStoreBrowseService` 之外的浏览器自动化作为兜底；若要多机共享，请把存储层替换为服务端数据库并加锁。
 
 ---

@@ -525,6 +525,23 @@ h3.section-label:first-child { margin-top: 0; }
 .login-check { display: flex; align-items: center; gap: 8px; padding: 9px 11px; background: rgba(0, 0, 0, 0.18); border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .login-check:hover { border-color: var(--line-strong); }
 .login-check input { accent-color: var(--accent); }
+.login-tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.login-tab {
+  padding: 8px 16px; background: transparent; border: none; border-bottom: 2px solid transparent;
+  color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer;
+}
+.login-tab:hover { color: #e5f1fa; }
+.login-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.login-consent { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; margin-top: 10px;
+  background: rgba(102, 192, 244, 0.07); border: 1px solid rgba(102, 192, 244, 0.22);
+  border-radius: 5px; font-size: 12.5px; line-height: 1.7; color: #c7d5e0; }
+.login-consent input { accent-color: var(--accent); margin-top: 3px; }
+.login-result { margin-top: 12px; padding: 12px 14px; background: rgba(0, 0, 0, 0.2);
+  border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px; line-height: 1.9; }
+.login-result .k { color: var(--muted); display: inline-block; min-width: 120px; }
+.login-result .v { color: #dfeaf3; }
+.login-code-row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+.login-code-row .input { flex: 1; }
 
 /* 设置 */
 .settings-grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
