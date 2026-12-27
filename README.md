@@ -2,7 +2,7 @@
 
 一个 Windows 本地 Steam 多账号控制台：**多地区愿望单比价与自动调度**、**多账号游戏库与家庭共享管理**、**账号切换与一键启动**，内置真实 Steam 商店页面与本地可视化界面。
 
-- 便携版（推荐）：下载 `steam-manager-v0.6.2-win64.zip`，解压后双击 `开始使用.cmd`，无需安装 Python。
+- 便携版（推荐）：下载 `steam-manager-v0.6.3-win64.zip`，解压后双击 `开始使用.cmd`，无需安装 Python。
 - 所有 Steam 账号凭据仅使用 Fernet 加密保存在本机 `%USERPROFILE%\.steam-manager\`，不会上传到任何服务器。
 - 仅支持 Windows 10/11；仅供管理你本人拥有的 Steam 账号，请遵守 Steam 服务条款。
 
@@ -27,7 +27,7 @@
 ## 下载与安装（便携版）
 
 1. 打开 GitHub Releases 页面：`https://github.com/YEYUSADA/steam-manager/releases/latest`
-2. 下载 **`steam-manager-v0.6.2-win64.zip`**（约 19 MB）。
+2. 下载 **`steam-manager-v0.6.3-win64.zip`**（约 19 MB）。
 3. 解压到任意目录（建议路径中不含过长的中文/空格，例如 `D:\steam游戏管家\`）。
 4. 双击 **`开始使用.cmd`**，程序会启动本地服务并自动打开浏览器界面：`http://127.0.0.1:8765/`。
 5. 保持 cmd 窗口开启；关闭窗口或按 `Ctrl+C` 即可结束服务。日志会同时显示在窗口并写入 `%USERPROFILE%\.steam-manager\logs\gui-YYYY-MM-DD.log`。
@@ -227,11 +227,16 @@ steam_manager/
 └── cli/             # Typer 命令与交互菜单
 ```
 
-测试：244 个用例，覆盖 Steam 协议解析与回退、加密与脱敏、账号切换回滚、愿望单流程、汇率、图片解析、商店网关、任务队列、登录与绑定等；在 Python 3.9 与 3.13 下均通过。
+测试：246 个用例，覆盖 Steam 协议解析与回退、加密与脱敏、账号切换回滚、愿望单流程、汇率、图片解析、商店网关、任务队列、登录与绑定等；在 Python 3.9 与 3.13 下均通过。
 
 ---
 
 ## 版本记录
+
+### v0.6.3
+- 商店写操作遇到 `{"success": false, "wishlistCount": 0}` 时明确识别为**商店 Cookie / sessionid 失效**（`SteamSessionExpiredError`），不再误报为“接口调用失败”
+- 愿望单增删首次遇到会话失效即自动中止，并提示在账号页重新登录刷新商店 Cookie，避免 100+ 个动作逐个空跑失败
+- 修正执行器误导性的“已重试”文案（普通业务错误不会被重试）
 
 ### v0.6.2
 - 更名为 **steam游戏管家**，启用全新圆形活塞徽标（界面 favicon、exe 图标同步更新）

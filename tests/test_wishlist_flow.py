@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
+import pytest
+
 from steam_manager.config import Config
 from steam_manager.steam_api.endpoints import PriceInfo, WishlistEntry
-from steam_manager.steam_api.errors import SteamAuthError, SteamPrivateWishlistError
+from steam_manager.steam_api.errors import SteamAuthError, SteamPrivateWishlistError, SteamSessionExpiredError
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, PlannedAction
 from steam_manager.wishlist.executor import WishlistExecutor
 from steam_manager.wishlist.scanner import WishlistScanner
@@ -320,3 +322,31 @@ def test_reprice_skips_unavailable_and_free_quotes(repos):
     assert service.reprice_quotes() == 0
     after = {(q.account_id, q.appid): q.price_cny for q in repos.wishlist.list_quotes()}
     assert before == after
+
+
+def test_executor_aborts_immediately_on_expired_store_cookie(repos):
+    """商店会话失效（wishlistCount=0）时首错即停，并提示重新登录刷新 Cookie。"""
+    service, _store, calls, warnings, accounts = build_env(repos)
+    account = accounts["main"]
+
+    class ExpiredSession:
+        def remove_from_wishlist(self, appid: int) -> None:
+            calls.append((account.id, ACTION_REMOVE, appid))
+            raise SteamSessionExpiredError(
+                f"removefromwishlist({appid}) 失败：商店 Cookie / sessionid 已失效（wishlistCount=0）"
+            )
+
+    service.executor.session_factory = lambda _account_id: ExpiredSession()
+    actions = [
+        PlannedAction(appid=100 + i, game_name=f"Game {100 + i}", account_id=account.id,
+                      account_label=account.label, action=ACTION_REMOVE, reason="已拥有")
+        for i in range(3)
+    ]
+    with pytest.raises(SteamSessionExpiredError, match="重新登录"):
+        service.executor.execute(actions, dry_run=False)
+
+    # 只发送了第一个动作就中止，不再空跑剩余 100+ 个请求
+    assert len(calls) == 1
+    assert any("商店 Cookie 已失效" in w for w in warnings)
+    audit_rows = repos.audit.recent(limit=10)
+    assert len(audit_rows) == 1 and audit_rows[0].result == "auth_error"

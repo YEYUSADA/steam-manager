@@ -13,6 +13,7 @@ from steam_manager.steam_api.errors import (
     SteamAuthError,
     SteamError,
     SteamPrivateWishlistError,
+    SteamSessionExpiredError,
     SteamTransientError,
 )
 from steam_manager.steam_api.http import HttpJsonClient
@@ -458,3 +459,25 @@ def test_store_session_failure_classification():
     session_garbage = StoreSessionApi(make_client(garbage), "sid")
     with pytest.raises(SteamError):
         session_garbage.add_to_wishlist(1)
+
+
+def test_store_session_expired_cookie_wishlist_count_zero():
+    """Steam 商店会话失效返回 {"success": false, "wishlistCount": 0} 时归类为会话过期。"""
+
+    def expired(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": False, "wishlistCount": 0})
+
+    def normal_failure(request: httpx.Request) -> httpx.Response:
+        # wishlistCount 是当前愿望单总数，非 0 时属于普通业务失败
+        return httpx.Response(200, json={"success": False, "wishlistCount": 81})
+
+    expired_session = StoreSessionApi(make_client(expired), "sid")
+    with pytest.raises(SteamSessionExpiredError, match="重新登录"):
+        expired_session.remove_from_wishlist(40700)
+    with pytest.raises(SteamSessionExpiredError, match="重新登录"):
+        expired_session.add_to_wishlist(40700)
+
+    other_session = StoreSessionApi(make_client(normal_failure), "sid")
+    with pytest.raises(SteamError) as exc_info:
+        other_session.remove_from_wishlist(40700)
+    assert not isinstance(exc_info.value, SteamSessionExpiredError)

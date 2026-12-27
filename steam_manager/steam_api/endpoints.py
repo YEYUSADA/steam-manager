@@ -18,6 +18,7 @@ from steam_manager.steam_api.errors import (
     SteamError,
     SteamParseError,
     SteamPrivateWishlistError,
+    SteamSessionExpiredError,
 )
 from steam_manager.steam_api.http import HttpJsonClient
 
@@ -660,6 +661,14 @@ class StoreSessionApi:
             if success in (1, True, "1"):
                 return
             message = str(data.get("message") or data.get("error") or "").lower()
+            # Steam 商店在 sessionid / steamLoginSecure 失效时返回
+            # {"success": false, "wishlistCount": 0}；wishlistCount 是用户当前愿望单总数，
+            # 0 表示服务端未识别到有效的用户愿望单上下文（并非“该游戏不在愿望单”）。
+            if action in ("addtowishlist", "removefromwishlist") and str(data.get("wishlistCount")) == "0":
+                raise SteamSessionExpiredError(
+                    f"{action}({appid}) 失败：商店 Cookie / sessionid 已失效（wishlistCount=0），"
+                    "请重新登录该账号刷新商店 Cookie"
+                )
             if "not logged" in message or "login" in message or success in (2, 15):
                 raise SteamAuthError(f"{action}({appid}) 会话失效: {data}")
             raise SteamError(f"{action}({appid}) 失败: {json.dumps(data, ensure_ascii=False)[:200]}")

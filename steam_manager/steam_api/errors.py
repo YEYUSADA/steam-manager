@@ -19,6 +19,15 @@ class SteamAuthError(SteamError):
     """认证失败：API Key 无效、资料私密、商店 Cookie 过期或缺少登录态。"""
 
 
+class SteamSessionExpiredError(SteamAuthError):
+    """商店写操作会话失效（Steam 返回 ``{"success": false, "wishlistCount": 0}``）。
+
+    读愿望单使用 Web API Key，不受商店 Cookie 影响；写愿望单依赖
+    ``sessionid`` + ``steamLoginSecure``。一旦出现此异常，说明该账号的商店
+    会话已失效，必须重新登录刷新 Cookie，继续批量执行其余动作没有意义。
+    """
+
+
 class SteamPrivateWishlistError(SteamError):
     """愿望单私密，无法通过公开接口扫描。"""
 

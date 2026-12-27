@@ -1,7 +1,7 @@
 """愿望单增删执行器：带审计日志、失败分类与 dry-run。
 
 - 每次远程调用前由 ``HttpJsonClient.post_form`` 的限速装饰器随机等待 1–2 秒，
-  失败按指数退避重试最多 3 次；
+  瞬时/网络错误按指数退避重试最多 3 次；业务失败直接记录不重试；
 - 每条操作（成功/失败/会话失效）都写入 ``audit_log``；
 - ``dry_run=True`` 时只返回计划，不发起任何请求、不写审计、不改本地成员表；
 - 成功后同步更新本地 ``wishlist_items`` 成员关系，使随后生成的 report 立即反映结果。
@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from steam_manager.steam_api.endpoints import StoreSessionApi
-from steam_manager.steam_api.errors import SteamAuthError, SteamError
+from steam_manager.steam_api.errors import SteamAuthError, SteamError, SteamSessionExpiredError
 from steam_manager.storage.dao import Repositories
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, PlannedAction
 
@@ -99,6 +99,19 @@ class WishlistExecutor:
                     self._after_success(action, added=False)
                 else:  # pragma: no cover - 防御性检查
                     raise SteamError(f"未知动作: {action.action}")
+            except SteamSessionExpiredError as exc:
+                # 会话在写操作过程中失效：继续对同一账号/其余动作发请求只会全部失败，
+                # 立即中止并给出明确的重新登录指引（此前成功的动作已写入成员表与审计）。
+                detail = f"商店 Cookie 已失效：{exc}"
+                self._record(action, "auth_error", detail)
+                report.failed.append((action, detail))
+                self._warn(f"[{action.account_label}] {action.action} {action.appid} 失败：{detail}")
+                if on_progress:
+                    on_progress(index, total, f"[{action.account_label}] 商店 Cookie 已失效（{index}/{total}）")
+                raise SteamSessionExpiredError(
+                    f"账号 [{action.account_label}] 的商店 Cookie / sessionid 已失效，"
+                    "愿望单增删已自动中止；请在账号页重新登录该账号（扫码或账号密码）刷新商店 Cookie，然后重新执行"
+                ) from exc
             except SteamAuthError as exc:
                 detail = f"会话失效或缺少 Cookie：{exc}"
                 self._record(action, "auth_error", detail)
@@ -108,7 +121,7 @@ class WishlistExecutor:
                     on_progress(index, total, f"[{action.account_label}] 操作失败（{index}/{total}）")
                 continue
             except SteamError as exc:
-                detail = f"接口调用失败（已重试）：{exc}"
+                detail = f"接口调用失败：{exc}"
                 self._record(action, "failed", detail)
                 report.failed.append((action, detail))
                 self._warn(f"[{action.account_label}] {action.action} {action.appid} 失败：{detail}")
