@@ -17,6 +17,7 @@ from steam_manager.cli.context import AppContext
 from steam_manager.gui.data import RATE_SOURCE_TEXT, base_symbol, format_local_price
 from steam_manager.library.localizer import AppNameLocalizer
 from steam_manager.steam_api.errors import SteamError
+from steam_manager.steampy.service import sync_steampy_prices
 from steam_manager.storage.db import now_iso
 from steam_manager.switcher import elevation
 from steam_manager.switcher import installed as game_installed
@@ -361,6 +362,38 @@ def job_wishlist_sync(
         on_progress=on_progress,
     )
     job.check_cancel()
+    steampy_stats: Optional[Dict[str, Any]] = None
+    if bool(ctx.config.get("steampy.enabled", True)):
+        py_appids = sorted({decision.appid for decision in outcome.decisions})
+        if py_appids:
+            total_py = len(py_appids)
+            job.set_progress(89, f"同步 SteamPY 价格（{total_py} 款）…")
+            job.log(f"同步 SteamPY 价格（steampy.com）：共 {total_py} 款，按配置阈值 {float(ctx.config.get('steampy.low_price_ratio', 0.70)) * 100:.0f}% 标记低价 Key")
+
+            def on_py_progress(done: int, total: int, text: str) -> None:
+                job.set_progress(89 + int(4 * done / max(1, total)), f"同步 SteamPY 价格 {done}/{total}")
+                if done == 1 or done == total or done % 20 == 0:
+                    job.log(text)
+
+            try:
+                py_report = sync_steampy_prices(
+                    ctx,
+                    py_appids,
+                    on_progress=on_py_progress,
+                    cancel_check=job.check_cancel,
+                )
+                steampy_stats = py_report.as_dict()
+                job.log(
+                    f"SteamPY 价格同步完成：找到 {py_report.found} 款，未录入 {py_report.not_found} 款，"
+                    f"失败 {py_report.failed} 款，缓存命中 {py_report.from_cache} 款"
+                )
+            except JobCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - SteamPY 属于增强信息，失败不影响愿望单主流程
+                logger.warning("SteamPY 价格同步失败（不影响愿望单比价）：%s", exc)
+                job.warn(f"SteamPY 价格同步失败（不影响愿望单比价）：{exc}")
+                steampy_stats = {"enabled": True, "error": str(exc)}
+    job.check_cancel()
     job.set_progress(93, "生成比价决策")
     summary = outcome.scan
     scanned_text = "、".join(
@@ -402,6 +435,7 @@ def job_wishlist_sync(
             "planned_removes": 0,
             "executed_ok": 0,
             "executed_failed": 0,
+            "steampy": steampy_stats,
         }
 
     if dry_run:
@@ -420,6 +454,7 @@ def job_wishlist_sync(
             "planned_removes": remove_planned,
             "executed_ok": 0,
             "executed_failed": 0,
+            "steampy": steampy_stats,
         }
 
     failed_keys = {}
@@ -442,6 +477,7 @@ def job_wishlist_sync(
         "planned_removes": remove_planned,
         "executed_ok": succeeded,
         "executed_failed": failed,
+        "steampy": steampy_stats,
     }
     job.result = result
     if failed:

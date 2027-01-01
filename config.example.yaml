@@ -72,3 +72,17 @@ steam_api:
   # 全局 Steam Web API Key（https://steamcommunity.com/dev/apikey），也可在 account add 时按账号单独配置
   web_api_key: ""
   language: "schinese"
+
+steampy:
+  # 是否在愿望单同步比价时拉取 SteamPY（steampy.com）的 CDK 最低价 / 代购价 / 市场价（人民币）
+  enabled: true
+  # “低价 Key”判定阈值：CDK 最低价 ≤ 当前 Steam 最低价 × 该比例时高亮提示（默认 0.70 = 70%）
+  low_price_ratio: 0.70
+  # 价格缓存有效小时数（期间再次扫描不会重复请求 SteamPY）
+  cache_hours: 24
+  # Steam 购买选项 subid 的缓存天数（subid 基本不会变）
+  sub_cache_days: 30
+  # 每个查询任务结束后的间隔秒数（独立于 Steam 请求限速）
+  delay_seconds: 0.25
+  # 并发查询线程数（首次同步需要逐个游戏查 subid + SteamPY，并发可显著缩短耗时；1 表示串行）
+  max_workers: 6

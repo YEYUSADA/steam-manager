@@ -65,6 +65,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "web_api_key": "",
         "language": "schinese",
     },
+    # SteamPY（steampy.com）第三方价格：愿望单同步比价时拉取 CDK 最低价 / 代购价 / 市场价（人民币）
+    "steampy": {
+        "enabled": True,
+        "low_price_ratio": 0.70,
+        "cache_hours": 24,
+        "sub_cache_days": 30,
+        "delay_seconds": 0.25,
+        # 并发查询线程数（首次同步对每个 AppID 各 1 次 Steam appdetails + 1 次 SteamPY）
+        "max_workers": 6,
+    },
 }
 
 

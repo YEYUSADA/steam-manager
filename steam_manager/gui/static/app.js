@@ -84,22 +84,42 @@
   async function api(path, options) {
     options = options || {};
     var method = options.method || 'GET';
+    var timeoutMs = options.timeoutMs || 20000;
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var init = { method: method, headers: {} };
     if (options.body !== undefined && options.body !== null) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(options.body);
     }
+    if (controller) init.signal = controller.signal;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
     var resp;
     try { resp = await fetch(path, init); }
-    catch (err) { throw new Error('无法连接本地服务：' + err.message); }
+    catch (err) {
+      if (timer) clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        var te = new Error('请求本地服务超时（' + Math.round(timeoutMs / 1000) + ' 秒）：服务可能卡住、端口被占用，或浏览器/代理拦截了 127.0.0.1');
+        te.code = 'timeout';
+        throw te;
+      }
+      var ne = new Error('无法连接本地服务：' + ((err && err.message) || err) + '（请确认 cmd 窗口仍在运行；若一直“连接中”请把 127.0.0.1、localhost 加入代理绕过列表）');
+      ne.code = 'network';
+      throw ne;
+    }
+    if (timer) clearTimeout(timer);
     var text = await resp.text();
     var data = null;
     if (text) {
-      try { data = JSON.parse(text); } catch (e) { data = { error: text.slice(0, 300) }; }
+      try { data = JSON.parse(text); } catch (e) { data = { error: text.slice(0, 400) }; }
     }
     if (!resp.ok) {
-      var error = new Error((data && data.error) || ('请求失败（HTTP ' + resp.status + '）'));
+      var msg = (data && data.error) || ('请求失败（HTTP ' + resp.status + '）');
+      if (resp.status === 502 || resp.status === 504) {
+        msg += '（HTTP ' + resp.status + '：请求疑似被系统/浏览器代理拦截，请将 127.0.0.1 与 localhost 加入代理绕过列表）';
+      }
+      var error = new Error(msg);
       error.status = resp.status;
+      error.code = (resp.status === 502 || resp.status === 504) ? 'proxy' : 'http';
       throw error;
     }
     return data || {};
@@ -316,7 +336,7 @@
     var result = document.getElementById('queueDetailResult');
     if (result) {
       if (job.status === 'success') result.innerHTML = '<div class="job-result success">✓ ' + esc((job.result && job.result.message) || '任务已完成') + '</div>';
-      else if (job.status === 'failed') result.innerHTML = '<div class="job-result failed">✗ ' + esc(job.error || '任务失败') + '</div>';
+      else if (job.status === 'failed') result.innerHTML = '<div class="job-result failed">✗ ' + esc(job.error || '任务失败') + ' <button class="btn ghost xs" id="jobDiagBtn" style="margin-left:6px">问题排查 / 诊断</button></div>';
       else if (job.status === 'cancelled') result.innerHTML = '<div class="job-result">任务已终止</div>';
       else result.innerHTML = '';
     }
@@ -324,6 +344,8 @@
     if (confirmBox) confirmBox.innerHTML = jobConfirmBox(job);
     var cancelBox = document.getElementById('queueDetailCancel');
     if (cancelBox) cancelBox.innerHTML = jobCancelBtn(job);
+    var jobDiag = document.getElementById('jobDiagBtn');
+    if (jobDiag) jobDiag.onclick = function () { openDiagnosticsModal({ title: '任务失败：' + job.title, summary: job.error || '任务执行失败', job: job }); };
   }
 
   function queueListHtml(jobs) {
@@ -526,7 +548,11 @@
         await refreshJobs();
       } else if (page === 'wishlist') state.data.wishlist = await api('/api/wishlist');
       else if (page === 'library') state.data.library = await api('/api/library');
-      else if (page === 'accounts') state.data.accounts = await api('/api/accounts');
+      else if (page === 'accounts') {
+        state.data.accounts = await api('/api/accounts');
+        var scAuto = state.data.accounts.session_check || {};
+        if (!scAuto.running && scAuto.date !== scAuto.today) triggerSessionCheck(false, true);
+      }
       else if (page === 'jobs') await refreshJobs();
       else if (page === 'rates') state.data.rates = await api('/api/rates');
       else if (page === 'settings') state.data.config = await api('/api/config');
@@ -537,10 +563,18 @@
       renderPage();
       updateNavCountsFromData();
     } catch (err) {
-      document.getElementById('page').innerHTML = '<div class="empty"><h3>加载失败</h3><p>' + esc(err.message) + '</p><button class="btn primary" id="retryLoad">重试</button></div>';
+      var isConn = err.code === 'timeout' || err.code === 'network' || err.code === 'proxy' || err.status >= 500;
+      document.getElementById('page').innerHTML = '<div class="empty"><h3>' + (isConn ? '无法连接本地服务' : '加载失败') + '</h3><p>' + esc(err.message) + '</p>' +
+        '<button class="btn primary" id="retryLoad">重试</button> ' + (isConn ? '<button class="btn ghost" id="loadDiag">查看诊断</button>' : '') + '</div>';
       var btn = document.getElementById('retryLoad');
       if (btn) btn.onclick = function () { loadPage(page); };
+      var loadDiagBtn = document.getElementById('loadDiag');
+      if (loadDiagBtn) loadDiagBtn.onclick = function () { openDiagnosticsModal({ title: '页面加载失败', summary: err.message }); };
       document.getElementById('pageSub').textContent = '';
+      if (isConn && !state.diagAutoShown) {
+        state.diagAutoShown = true;
+        openDiagnosticsModal({ title: '本地服务连接异常', summary: err.message });
+      }
     }
   }
 
@@ -636,6 +670,33 @@
       (tags.length ? '<div class="pc-tags">' + tags.join('') + '</div>' : '') + '</div>';
   }
 
+  function steampyBadgeHtml(game, data) {
+    var py = game.steampy;
+    var enabled = !data.steampy || data.steampy.enabled !== false;
+    if (!enabled || !py) return '';
+    if (!py.found) {
+      return '<div class="py-line py-none" title="' + esc(py.message || '') + '">SteamPY：' + esc(py.message || '暂无该游戏价格') + '</div>';
+    }
+    var cls = 'py-line' + (py.is_cheaper ? ' cheaper' : '') + (py.is_low_key ? ' lowkey' : '');
+    var parts = ['<span class="py-brand">SteamPY</span>'];
+    if (py.key_price !== null && py.key_price !== undefined) {
+      parts.push('<span class="py-price">CDK ' + fmtBase(py.key_price) + '</span>');
+    }
+    if (py.dai_price !== null && py.dai_price !== undefined) {
+      parts.push('<span class="py-sub">代购 ' + fmtBase(py.dai_price) + '</span>');
+    }
+    if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) {
+      parts.push('<span class="py-off">低于现价 ' + py.discount_pct + '%</span>');
+    }
+    if (py.is_low_key) {
+      parts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ 现价 ' + py.threshold_pct + '%）</span>');
+    }
+    var tip = 'SteamPY（steampy.com）CDK 最低价';
+    if (py.key_price_cny !== null && py.key_price_cny !== undefined) tip += '：¥' + Number(py.key_price_cny).toFixed(2);
+    if (py.fetched_at) tip += '；更新于 ' + py.fetched_at;
+    return '<div class="' + cls + '" title="' + esc(tip) + '">' + parts.join('') + '</div>';
+  }
+
   function wlRowHtml(game, data) {
     var offeredIds = {};
     game.offers.forEach(function (o) { offeredIds[o.account_id] = true; });
@@ -648,13 +709,17 @@
     }).join('');
     var notesHtml = (game.notes && game.notes.length) ? '<div class="wl-notes">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
     var inWlText = game.in_wishlist_accounts.length ? ('已在 ' + game.in_wishlist_accounts.length + ' 个愿望单') : '未加愿望单';
+    var py = game.steampy;
     var extraChips = (game.is_owned ? '<span class="chip green" title="直接拥有：' + esc((game.owned_by || []).join('、')) + '">已直接拥有</span>' : '') +
-      (game.is_unowned_dlc ? '<span class="chip blue">未拥有 DLC · 已保留</span>' : '');
+      (game.is_unowned_dlc ? '<span class="chip blue">未拥有 DLC · 已保留</span>' : '') +
+      (py && py.found && py.is_low_key ? '<span class="chip gold" title="SteamPY CDK 价 ≤ 当前最低价 × ' + py.threshold_pct + '%">⚡ 低价 Key</span>' : '') +
+      (py && py.found && py.is_cheaper && !py.is_low_key ? '<span class="chip green" title="SteamPY CDK 价低于当前 Steam 最低价">SteamPY 更低</span>' : '');
     return '<div class="wl-row" data-appid="' + game.appid + '">' +
       '<div>' + gameImg(game.appid, 'header', game.name, 'wl-media') + '</div>' +
       '<div class="wl-main">' +
       '<div class="wl-head"><h3 class="wl-title">' + esc(game.name) + '</h3>' + (game.name_en ? '<span class="wl-title-en">' + esc(game.name_en) + '</span>' : '') + '<span class="wl-appid">AppID ' + game.appid + '</span>' + '<span class="wl-inwl ' + (game.in_wishlist_accounts.length ? 'on' : '') + '">' + esc(inWlText) + '</span>' + extraChips + (game.actions.length ? '<span class="chip blue">待操作 ' + game.actions.length + '</span>' : '') + '</div>' +
       '<div class="wl-prices">' + offerHtml + '</div>' +
+      steampyBadgeHtml(game, data) +
       (actionsHtml ? '<div class="wl-actions-line">' + actionsHtml + '</div>' : '') + notesHtml +
       '</div>' +
       '<div class="wl-side">' +
@@ -750,8 +815,17 @@
       '<span class="chip yellow">待移除 ' + data.stats.removes + '</span>' +
       '<span class="chip">容差 ' + fmtBase(data.tolerance_cny) + '</span>' +
       '<span class="chip dim">上次扫描：' + esc(data.last_scanned || '尚未扫描') + '</span>' +
+      (data.steampy && data.steampy.enabled
+        ? '<span class="chip ' + (data.steampy.low_key ? 'gold' : 'dim') + '" title="SteamPY CDK 价 ≤ 当前最低价 × ' + data.steampy.threshold_pct + '%">⚡ SteamPY 低价 Key ' + (data.steampy.low_key || 0) + '</span>' +
+          '<span class="chip ' + (data.steampy.cheaper ? 'green' : 'dim') + '" title="SteamPY CDK 价低于当前 Steam 最低价的游戏数">SteamPY 更低 ' + (data.steampy.cheaper || 0) + '</span>'
+        : '<span class="chip dim">SteamPY 已关闭</span>') +
       '<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">' + accountsHtml + '</span></div>' +
-      '<div class="muted small">已直接拥有的游戏会自动从所有愿望单移除；对应游戏未实际拥有的 DLC 会保留。价格均按基准货币 ' + esc(data.base || baseCurrency()) + ' 折算，点卡片看详情。</div>' +
+      '<div class="muted small">已直接拥有的游戏会自动从所有愿望单移除；对应游戏未实际拥有的 DLC 会保留。价格均按基准货币 ' + esc(data.base || baseCurrency()) + ' 折算，点卡片看详情。' +
+      (data.steampy && data.steampy.enabled
+        ? '<br>SteamPY 价格来自第三方 steampy.com（CDK 最低价 / 代购价，人民币）：CDK 价低于当前最低价时高亮显示；CDK 价 ≤ 当前最低价 × ' + data.steampy.threshold_pct + '% 标“低价 Key”（阈值可在设置中修改）' +
+          (data.steampy.last_sync ? '；上次同步 ' + esc(String(data.steampy.last_sync).slice(5, 16)) : '；点“扫描并比价”时同步') + '。'
+        : '') +
+      '</div>' +
       '</div>' +
       '<div class="toolbar filter-bar">' +
       '<div class="search-field">' + SEARCH_ICON +
@@ -792,6 +866,25 @@
       return '<div class="act-badge ' + (a.action === 'add' ? 'add' : 'remove') + '" style="display:block;padding:6px 10px;margin-bottom:6px">' + (a.action === 'add' ? '＋ 待添加' : '－ 待移除') + ' <b>' + esc(a.account_label) + '</b> — ' + esc(a.reason) + '</div>';
     }).join('');
     var notes = (game.notes && game.notes.length) ? '<h3 class="section-label">说明</h3><div class="muted small" style="line-height:1.9">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
+    var py = game.steampy;
+    var pyDetail = '';
+    if (py && py.found) {
+      pyDetail = '<h3 class="section-label">SteamPY 价格（第三方 · 人民币）</h3><div class="py-detail' + (py.is_low_key ? ' lowkey' : (py.is_cheaper ? ' cheaper' : '')) + '">' +
+        '<div class="py-detail-grid">' +
+        '<div><span>CDK 最低价</span><b>' + (py.key_price_cny !== null && py.key_price_cny !== undefined ? '¥' + Number(py.key_price_cny).toFixed(2) : '-') + '</b></div>' +
+        '<div><span>代购价</span><b>' + (py.dai_price_cny !== null && py.dai_price_cny !== undefined ? '¥' + Number(py.dai_price_cny).toFixed(2) : '-') + '</b></div>' +
+        '<div><span>市场价</span><b>' + (py.market_price_cny !== null && py.market_price_cny !== undefined ? '¥' + Number(py.market_price_cny).toFixed(2) : '-') + '</b></div>' +
+        '</div>' +
+        (py.is_cheaper
+          ? '<div class="py-detail-note">低于当前 Steam 最低价（' + fmtBase(game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 现价 ' + py.threshold_pct + '%）' : '') + '</div>'
+          : '<div class="py-detail-note muted">SteamPY CDK 价不低于当前 Steam 最低价</div>') +
+        '<div class="py-detail-links">' + (py.url ? '<a class="btn ghost xs" href="' + esc(py.url) + '" target="_blank" rel="noopener">SteamPY CDK 页面 ↗</a> ' : '') +
+        (py.hot_url ? '<a class="btn ghost xs" href="' + esc(py.hot_url) + '" target="_blank" rel="noopener">SteamPY 代购页面 ↗</a>' : '') +
+        '<span class="muted small"> 更新于 ' + esc(py.fetched_at || '-') + '</span></div>' +
+        '</div>';
+    } else if (py && py.found === false) {
+      pyDetail = '<h3 class="section-label">SteamPY 价格</h3><div class="muted small">' + esc(py.message || 'SteamPY 暂未录入该游戏') + '</div>';
+    }
     openModal(
       '<div class="modal-head"><h3 class="modal-title">' + esc(game.name) + ' <span class="muted small">AppID ' + game.appid + '</span></h3><button class="modal-close" data-close>×</button></div>' +
       '<div class="modal-body">' + gameImg(game.appid, 'capsule_big', game.name, 'detail-hero') +
@@ -803,6 +896,7 @@
       (game.is_unowned_dlc ? '<span class="chip blue">未拥有 DLC（已保留）</span>' : '') + '</div>' +
       '<h3 class="section-label">各区价格</h3>' +
       '<table class="table offers-table"><thead><tr><th>账号</th><th>地区</th><th>本地价格</th><th>折合 ' + esc(baseCurrency()) + '</th><th>标记</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="muted">暂无报价</td></tr>') + '</tbody></table>' +
+      pyDetail +
       '<h3 class="section-label">调度计划</h3>' + (actions || '<div class="muted">当前无需增删（已满足比价规则）</div>') + notes + '</div>' +
       '<div class="modal-foot"><a class="btn ghost" href="https://store.steampowered.com/app/' + game.appid + '/" target="_blank" rel="noopener">打开 Steam 商店页 ↗</a><button class="btn" data-close>关闭</button></div>'
     );
@@ -1270,16 +1364,37 @@
   }
 
   /* ------------------------------------------------------------ 账号（顶部仅保留 3 按钮 + 统一登录弹窗） */
+  function pollSessionCheck(tries) {
+    setTimeout(function () {
+      api('/api/accounts', { timeoutMs: 8000 }).then(function (data) {
+        state.data.accounts = data;
+        var running = !!(data.session_check && data.session_check.running);
+        if (running && tries < 45) { pollSessionCheck(tries + 1); return; }
+        if (state.page === 'accounts') renderAccounts();
+        if (!running) toast('账号登录状态校验完成', 'success');
+      }).catch(function () { if (tries < 10) pollSessionCheck(tries + 1); });
+    }, 1000);
+  }
+
+  function triggerSessionCheck(force, silent) {
+    return api('/api/accounts/check-sessions', { method: 'POST', body: { force: !!force }, timeoutMs: 8000 }).then(function (res) {
+      if (!silent) toast(force ? '正在重新校验账号登录状态…' : '正在校验账号登录状态…', 'info');
+      pollSessionCheck(0);
+      return res;
+    }).catch(function (err) { if (!silent) toast(err.message, 'error'); });
+  }
+
   function renderAccounts() {
     var data = state.data.accounts;
     document.getElementById('topActions').innerHTML =
       '<button class="btn primary" id="accPassLogin">账号密码登录</button>' +
       '<button class="btn" id="accLogin">扫码登录</button>' +
+      '<button class="btn ghost" id="accCheck">检查账号状态</button>' +
       '<button class="btn ghost" id="accRefresh">刷新</button>';
     document.getElementById('accPassLogin').onclick = function () { openUnifiedLoginModal(null, 'password'); };
     document.getElementById('accLogin').onclick = function () { openUnifiedLoginModal(null, 'qr'); };
+    document.getElementById('accCheck').onclick = function () { triggerSessionCheck(true, false); };
     document.getElementById('accRefresh').onclick = function () { loadPage('accounts'); };
-    document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号';
     if (!data.accounts.length) {
       document.getElementById('page').innerHTML =
         '<div class="empty"><h3>还没有 Steam 账号</h3><p>直接用“账号密码登录”登录并自动绑定 SteamID、客户端登录名、钱包地区/货币与 Web API Key；<br>或用“扫码登录”获取商店 Cookie 后再添加账号。</p>' +
@@ -1288,24 +1403,47 @@
       document.getElementById('accEmptyQr').onclick = function () { openUnifiedLoginModal(null, 'qr'); };
       return;
     }
+    var sc = data.session_check || {};
+    var scSummary = sc.summary
+      ? ('登录状态' + (sc.checked_at ? '（' + String(sc.checked_at).slice(5, 16) + ' 校验）' : '') + '：有效 ' + sc.summary.valid + ' / ' + sc.summary.total +
+         (sc.summary.needs_relogin ? ' · 需重新登录 ' + sc.summary.needs_relogin : '') + (sc.summary.error ? ' · 异常 ' + sc.summary.error : ''))
+      : '';
     var rows = data.accounts.map(function (a) {
       var toggleBtn = '<button class="btn ghost small" data-toggle="' + esc(a.label) + '" data-enabled="' + (a.enabled ? '1' : '0') + '">' + (a.enabled ? '停用' : '启用') + '</button>';
       var delBtn = '<button class="btn danger small" data-del="' + esc(a.label) + '">移除</button>';
       var guardChip = a.guard_enabled
         ? '<span class="chip yellow">Guard ' + (a.has_shared_secret ? '· 已配自动令牌' : '· 需手动验证') + '</span>'
-        : '<span class="chip dim">未启用 Guard</span>';
-      var cookieChip = a.has_cookie ? '<span class="chip green">商店 Cookie 已配置</span>' : '<span class="chip red">缺少商店 Cookie</span>';
+        : '';
+      var sess = a.session_status || 'unknown';
+      var sessionChip;
+      if (sess === 'valid') sessionChip = '<span class="chip green" title="' + esc(a.session_message || '') + '">登录有效</span>';
+      else if (sess === 'expired') sessionChip = '<span class="chip red" title="' + esc(a.session_message || '') + '">登录已过期</span>';
+      else if (sess === 'missing') sessionChip = '<span class="chip red" title="' + esc(a.session_message || '') + '">未登录</span>';
+      else if (sess === 'error') sessionChip = '<span class="chip yellow" title="' + esc(a.session_message || '') + '">校验异常（网络）</span>';
+      else sessionChip = a.has_cookie ? '<span class="chip dim" title="今日尚未校验，点右上角“检查账号状态”">待校验</span>' : '<span class="chip red">缺少商店 Cookie</span>';
+      var pwdChip = a.has_password ? '<span class="chip blue" title="已加密保存密码：登录态过期时无需扫码，密码留空即可用保存的密码重新登录">已保存密码</span>' : '';
       var errChip = a.secret_error ? '<span class="chip red" title="' + esc(a.secret_error) + '">凭据解密失败</span>' : '';
+      var checked = a.session_checked_at ? ' <span class="muted small">校验于 ' + esc(String(a.session_checked_at).slice(5, 16)) + '</span>' : '';
+      var loginBtn = a.needs_relogin
+        ? '<button class="btn small warn" data-login="' + esc(a.label) + '" data-relogin="1">重新登录</button>'
+        : '<button class="btn small" data-login="' + esc(a.label) + '">登录</button>';
       return '<div class="acc-row ' + (a.enabled ? '' : 'disabled') + '">' +
         '<div class="acc-avatar" style="background:' + accountColor(a.label) + '">' + esc(a.label.slice(0, 1).toUpperCase()) + '</div>' +
-        '<div><div class="acc-name">' + esc(a.label) + (a.enabled ? '' : ' <span class="chip dim">已停用</span>') + ' ' + guardChip + ' ' + cookieChip + ' ' + errChip + '</div>' +
-        '<div class="acc-ids">SteamID64 ' + esc(a.steam_id64) + ' · 登录名 ' + esc(a.account_name || '-') + ' · 钱包 ' + esc((a.country || '').toUpperCase() || '未设置地区') + ' / ' + esc(a.currency || '-') + ' · ' + (a.has_api_key ? '已配 Web API Key' : '未配 Web API Key') + '</div>' +
+        '<div><div class="acc-name">' + esc(a.label) + (a.enabled ? '' : ' <span class="chip dim">已停用</span>') + ' ' + sessionChip + ' ' + pwdChip + ' ' + guardChip + ' ' + errChip + checked + '</div>' +
+        '<div class="acc-ids">SteamID64 ' + esc(a.steam_id64) + ' · 登录名 ' + esc(a.account_name || '-') + ' · 钱包 ' + esc((a.country || '').toUpperCase() || '未设置地区') + ' / ' + esc(a.currency || '-') + ' · ' + (a.has_api_key ? '已配 Web API Key' : '未配 Web API Key') + (a.has_api_key && a.api_key_status === 'invalid' ? '（<span style="color:#ffada7">Key 校验失败</span>）' : '') + '</div>' +
+        '<div class="acc-ids muted" style="margin-top:2px">' + esc(a.session_message || (a.has_cookie ? '尚未校验登录状态；每天首次访问会自动校验一次' : '尚未保存商店 Cookie，请先登录（扫码或账号密码）')) + '</div>' +
         '<div class="acc-stats"><span>愿望单 <b>' + a.wishlist_count + '</b></span><span>直接拥有 <b>' + a.direct_count + '</b></span><span>家庭库可见 <b>' + a.family_count + '</b></span><span class="muted">' + esc(a.created_at || '') + '</span></div></div>' +
-        '<div class="acc-actions"><button class="btn small" data-login="' + esc(a.label) + '">登录</button>' + toggleBtn + delBtn + '</div></div>';
+        '<div class="acc-actions">' + loginBtn + toggleBtn + delBtn + '</div></div>';
     }).join('');
     document.getElementById('page').innerHTML = '<div class="acc-list">' + rows + '</div>';
+    document.getElementById('pageSub').textContent = '共 ' + data.accounts.length + ' 个账号' + (scSummary ? ' · ' + scSummary : '');
     $$('[data-login]').forEach(function (btn) {
-      btn.addEventListener('click', function () { openUnifiedLoginModal([btn.dataset.login], 'qr'); });
+      btn.addEventListener('click', function () {
+        var label = btn.dataset.login;
+        var acc = data.accounts.find(function (x) { return x.label === label; }) || {};
+        var usePwd = btn.dataset.relogin === '1' && acc.has_password;
+        openUnifiedLoginModal([label], usePwd ? 'password' : 'qr');
+      });
     });
     $$('[data-toggle]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -1407,12 +1545,12 @@
       '<button class="modal-close" data-close>×</button></div>';
     openModal(head +
       '<div class="modal-body">' +
-      '<div class="muted small" style="line-height:1.85;margin-bottom:12px">使用 Steam 账号密码与手机令牌/邮箱验证码登录；已配置 shared_secret 时自动生成 5 位令牌。密码仅通过本机内存发给 Steam，不会写入日志。登录成功后自动获取并绑定 Steam 客户端登录名、SteamID64、钱包地区/货币与商店 Cookie。</div>' +
+      '<div class="muted small" style="line-height:1.85;margin-bottom:12px">使用 Steam 账号密码与手机令牌/邮箱验证码登录；已配置 shared_secret 时自动生成 5 位令牌。密码仅通过本机内存发给 Steam，不会写入日志。登录成功后自动获取并绑定 Steam 客户端登录名、SteamID64、钱包地区/货币与商店 Cookie。<b>已加密保存密码的账号可留空密码</b>，直接复用保存的密码与 shared_secret 重新登录（登录态过期时无需再次扫码或重输密码）。</div>' +
       '<div class="field-row">' +
       '<div class="field"><label>绑定账号别名（已有账号可直接复用，或新建）</label><select class="input" id="passLabel">' + options + '</select></div>' +
       '<div class="field"><label>Steam 登录名（已有账号可留空，自动复用）</label><input class="input" id="passName" placeholder="与 Steam 客户端 AccountName 一致" autocomplete="username"></div></div>' +
       '<div class="field-row">' +
-      '<div class="field"><label>Steam 密码 *</label><input class="input" id="passPwd" type="password" placeholder="输入密码" autocomplete="current-password"></div>' +
+      '<div class="field"><label>Steam 密码（已保存密码的账号可留空）</label><input class="input" id="passPwd" type="password" placeholder="输入密码；已保存密码时留空即可" autocomplete="current-password"></div>' +
       '<div class="field"><label>Steam Guard 5 位令牌 / 邮箱验证码（可留空）</label><input class="input" id="passCode" placeholder="已配 shared_secret 会自动生成"></div></div>' +
       '<div class="field"><label>Steam Guard shared_secret（可选，base64；用于自动生成令牌）</label><input class="input" id="passSecret" type="password" placeholder="留空则使用已保存的密钥或等待输入验证码"></div>' +
       '<label class="login-consent"><input type="checkbox" id="passAutoBind" checked>' +
@@ -1433,10 +1571,13 @@
     var domainField = document.getElementById('passDomainField');
     createKey.onchange = function () { domainField.style.display = createKey.checked ? 'flex' : 'none'; };
     document.getElementById('passStartBtn').onclick = function () {
+      var selLabel = document.getElementById('passLabel').value;
+      var selAcc = accounts.find(function (a) { return a.label === selLabel; });
+      var pwd = document.getElementById('passPwd').value;
       var body = {
-        label: document.getElementById('passLabel').value,
+        label: selLabel,
         account_name: document.getElementById('passName').value.trim(),
-        password: document.getElementById('passPwd').value,
+        password: pwd,
         guard_code: document.getElementById('passCode').value.trim(),
         shared_secret: document.getElementById('passSecret').value.trim(),
         auto_bind: document.getElementById('passAutoBind').checked,
@@ -1444,7 +1585,10 @@
         api_key_domain: document.getElementById('passDomain').value.trim(),
         save_password: document.getElementById('passSavePwd').checked
       };
-      if (!body.password) { toast('请输入 Steam 密码', 'warn'); return; }
+      if (!pwd) {
+        if (selAcc && selAcc.has_password) body.use_saved_password = true;
+        else { toast('请输入 Steam 密码（该账号尚未保存密码）', 'warn'); return; }
+      }
       if (body.create_api_key && !body.api_key_domain) { toast('请先填写 Web API Key 域名', 'warn'); return; }
       api('/api/login/password', { method: 'POST', body: body }).then(showPasswordLoginStatus)
         .catch(function (err) { toast(err.message, 'error'); });
@@ -1675,6 +1819,11 @@
       '<div class="field"><label>HTTP 代理（http.proxy）</label><input class="input" id="cfgProxy" value="' + esc(d.http.proxy || '') + '" placeholder="例如 http://127.0.0.1:7890；留空则直连或读环境变量"><div class="hint">程序不读取 Windows 系统代理；开了代理软件时请填写其 HTTP 端口。Steam 接口、商店搜索与图片下载都会使用这里。</div></div>' +
       '<div class="field"><label>愿望单比价容差（wishlist.price_tolerance_cny，基准货币单位）</label><input class="input" id="cfgTol" type="number" step="0.01" min="0" value="' + Number(d.wishlist.price_tolerance_cny).toFixed(2) + '"><div class="hint">报价与最低价之差不超过此值的账号视为“目标账号”，会被加入/保留在愿望单；默认 1.00（含等号）。</div></div>' +
       '<div class="field"><label>Steam 安装目录（steam.install_path，可留空自动探测）</label><input class="input" id="cfgSteam" value="' + esc(d.steam.install_path || '') + '" placeholder="例如 E:/Steam"></div>' +
+      '<div class="field"><label>SteamPY 第三方价格（steampy.com · 可关闭）</label>' +
+      '<label class="toggle-chip' + (d.steampy && d.steampy.enabled ? ' on' : '') + '"><input type="checkbox" id="cfgSteampyEnabled"' + (d.steampy && d.steampy.enabled ? ' checked' : '') + '><span class="switch"></span><span>扫描愿望单时同步 SteamPY CDK / 代购价格</span></label>' +
+      '<div class="hint">开启后“扫描并比价”会额外查询 SteamPY（第三方站点，价格以人民币计）：低于当前 Steam 最低价时高亮显示；低于当前价 × 阈值时提示“低价 Key”。关闭后不会访问 steampy.com。</div></div>' +
+      '<div class="field-row"><div class="field"><label>低价 Key 阈值（%，默认 70）</label><input class="input" id="cfgSteampyRatio" type="number" min="5" max="99" step="1" value="' + (d.steampy ? d.steampy.threshold_pct : 70) + '"><div class="hint">SteamPY CDK 价 ≤ 当前最低价 × 该比例时提示“低价 Key”。</div></div>' +
+      '<div class="field"><label>SteamPY 缓存时长（小时，默认 24）</label><input class="input" id="cfgSteampyCache" type="number" min="0" max="720" step="1" value="' + (d.steampy ? Math.round(Number(d.steampy.cache_hours || 24)) : 24) + '"><div class="hint">缓存期内再次扫描不重复请求 SteamPY（0 表示每次都查）。</div></div></div>' +
       '<div><button class="btn primary" id="cfgSave">保存设置</button></div></div>' +
       '<div class="card"><div class="card-title">程序信息</div><div class="kv">' +
       '<div class="k">版本</div><div class="v">v' + esc(d.version) + '</div>' +
@@ -1685,20 +1834,215 @@
       '</div></div></div>';
     document.getElementById('cfgSave').onclick = function () {
       var tolerance = parseFloat(document.getElementById('cfgTol').value);
-      api('/api/config', {
-        method: 'POST',
-        body: {
-          base_currency: document.getElementById('cfgBase').value,
-          proxy: document.getElementById('cfgProxy').value.trim(),
-          tolerance_cny: isNaN(tolerance) ? null : tolerance,
-          install_path: document.getElementById('cfgSteam').value.trim()
-        }
-      }).then(function (res) {
+      var payload = {
+        base_currency: document.getElementById('cfgBase').value,
+        proxy: document.getElementById('cfgProxy').value.trim(),
+        install_path: document.getElementById('cfgSteam').value.trim(),
+        steampy_enabled: document.getElementById('cfgSteampyEnabled').checked
+      };
+      if (!isNaN(tolerance)) payload.tolerance_cny = tolerance;
+      var pyRatioEl = document.getElementById('cfgSteampyRatio');
+      var pyRatio = pyRatioEl ? parseFloat(pyRatioEl.value) : NaN;
+      if (!isNaN(pyRatio)) payload.steampy_low_ratio = pyRatio;
+      var pyCacheEl = document.getElementById('cfgSteampyCache');
+      var pyCache = pyCacheEl ? parseFloat(pyCacheEl.value) : NaN;
+      if (!isNaN(pyCache)) payload.steampy_cache_hours = pyCache;
+      api('/api/config', { method: 'POST', body: payload }).then(function (res) {
         toast('设置已保存' + (res.saved && res.saved.length ? '：' + res.saved.join('、') : ''), 'success');
         state.data.config = res.config;
         renderSettings();
       }).catch(function (err) { toast(err.message, 'error'); });
     };
+  }
+
+  /* ------------------------------------------------------------ 服务诊断与异常弹窗 */
+  function diagProxyText(p) {
+    if (!p) return '未检测';
+    if (!p.enabled) return '未启用';
+    return '启用 ' + (p.server || '(地址未填写)') + (p.bypass_local ? '（已绕过本地）' : '（未绕过本地！）');
+  }
+
+  function defaultDiagSuggestions() {
+    return [
+      '确认启动服务的 cmd 窗口仍然开着；关闭窗口后服务会一起退出，请重新运行 开始使用.cmd。',
+      '若页面一直显示“连接中”：直接访问 http://127.0.0.1:8765/api/health ，能返回 {"ok": true} 说明服务正常，是浏览器或代理拦截了本地地址；请把 127.0.0.1、localhost 加入代理软件/扩展的绕过列表，或暂时关闭代理后刷新。',
+      '如果端口被占用：程序会自动改用 8766、8767… 并以 cmd 窗口显示的地址为准，也可运行 steam-manager.exe gui --port 8766 指定端口。',
+      '仍无法解决：点“复制诊断信息”或“下载诊断报告”反馈日志，也可点“打开日志目录”查看当日 gui 日志。'
+    ];
+  }
+
+  function formatDiagnosticsClient(report, options) {
+    options = options || {};
+    var lines = [];
+    lines.push('steam游戏管家 诊断信息');
+    lines.push('问题：' + (options.summary || '未知'));
+    lines.push('时间：' + new Date().toLocaleString());
+    lines.push('页面：' + location.href);
+    if (report && report.time) {
+      var svc = report.service || {};
+      lines.push('版本：v' + (report.version || '?') + '  诊断时间：' + report.time);
+      lines.push('服务地址：' + (svc.url || '-') + '  端口：' + (svc.port || '-') + '  自检可达：' + svc.reachable);
+      lines.push('PID：' + report.pid + '  日志文件：' + (report.log_file || '-'));
+      lines.push('Windows 系统代理：' + diagProxyText(report.system_proxy) + '  环境变量代理：' + JSON.stringify(report.env_proxy || {}));
+      if (report.warnings && report.warnings.length) {
+        lines.push(''); lines.push('【检测到的异常】');
+        report.warnings.forEach(function (w) { lines.push('- ' + w); });
+      }
+      if (report.suggestions && report.suggestions.length) {
+        lines.push(''); lines.push('【排查建议】');
+        report.suggestions.forEach(function (s, i) { lines.push((i + 1) + '. ' + s); });
+      }
+      if (report.failed_jobs && report.failed_jobs.length) {
+        lines.push(''); lines.push('【最近失败任务】');
+        report.failed_jobs.forEach(function (j) { lines.push('- ' + (j.finished_at || '') + ' ' + (j.title || '') + '：' + (j.error || '')); });
+      }
+      if (report.log_tail && report.log_tail.length) {
+        lines.push(''); lines.push('【最近日志】'); lines.push(report.log_tail.slice(-30).join('\n'));
+      }
+    } else {
+      lines.push('未能获取后端诊断：' + (options.error || '本地服务不可达'));
+      lines.push('浏览器：' + navigator.userAgent);
+      lines.push('在线状态：' + (navigator.onLine ? 'online' : 'offline'));
+    }
+    if (options.job && options.job.lines && options.job.lines.length) {
+      lines.push(''); lines.push('【任务日志：' + (options.job.title || '') + '】');
+      lines.push(options.job.lines.slice(-40).map(function (l) { return (l.time || '') + ' [' + (l.level || 'info') + '] ' + (l.text || ''); }).join('\n'));
+    }
+    return lines.join('\n');
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }).catch(function () { return false; });
+    }
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Promise.resolve(!!ok);
+    } catch (e) { return Promise.resolve(false); }
+  }
+
+  function renderDiagnosticsBody(options, report, fetchError) {
+    var body = document.getElementById('diagBody');
+    if (!body) return;
+    var html = '';
+    if (options && options.summary) html += '<div class="diag-problem"><b>问题描述：</b>' + esc(options.summary) + '</div>';
+    if (report) {
+      var svc = report.service || {};
+      var gw = svc.gateway || {};
+      html += '<div class="diag-grid">' +
+        '<div><span class="k">本地服务</span><span class="v">' + esc(svc.url || '-') + (svc.reachable ? ' · <b style="color:#c9ec67">自检可达</b>' : ' · <b style="color:#ffada7">自检不可达</b>') + '</span></div>' +
+        '<div><span class="k">商店网关</span><span class="v">' + esc(gw.origin || '-') + '</span></div>' +
+        '<div><span class="k">进程 PID</span><span class="v">' + esc(report.pid || '-') + ' · 启动于 ' + esc(svc.started_at || '-') + '</span></div>' +
+        '<div><span class="k">Windows 系统代理</span><span class="v">' + esc(diagProxyText(report.system_proxy)) + '</span></div>' +
+        '<div><span class="k">环境变量代理</span><span class="v mono">' + esc(JSON.stringify(report.env_proxy || {})) + '</span></div>' +
+        '<div><span class="k">日志文件</span><span class="v mono">' + esc(report.log_file || '-') + '</span></div>' +
+        '</div>';
+      if (report.warnings && report.warnings.length) {
+        html += '<div class="diag-warn"><b>检测到的异常</b>' + report.warnings.map(function (w) { return '<div>• ' + esc(w) + '</div>'; }).join('') + '</div>';
+      }
+      var suggestions = (report.suggestions && report.suggestions.length) ? report.suggestions : defaultDiagSuggestions();
+      html += '<div class="diag-suggest"><b>解决方案 / 排查建议</b><ol>' + suggestions.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol></div>';
+      if (report.failed_jobs && report.failed_jobs.length) {
+        html += '<div class="diag-sub">最近失败任务</div><div class="diag-fail">' + report.failed_jobs.slice(0, 5).map(function (j) {
+          return '<div><span class="muted">' + esc(j.finished_at || '') + '</span> ' + esc(j.title || '') + '：<span style="color:#ffb1ab">' + esc(j.error || '') + '</span></div>';
+        }).join('') + '</div>';
+      }
+      var tail = (report.log_tail || []).slice(-25);
+      html += '<div class="diag-sub">最近日志（' + esc(report.log_file || '') + '）</div><pre class="diag-log" id="diagLog">' + esc(tail.join('\n') || '（暂无日志）') + '</pre>';
+    } else {
+      html += '<div class="diag-warn"><b>无法获取后端诊断信息</b><div>' + esc((fetchError && fetchError.message) || '本地服务不可达，可能是服务已关闭、端口被占用或请求被代理拦截。') + '</div></div>';
+      html += '<div class="diag-suggest"><b>解决方案 / 排查建议</b><ol>' + defaultDiagSuggestions().map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol></div>';
+      html += '<div class="diag-sub">浏览器侧信息</div><div class="diag-grid">' +
+        '<div><span class="k">页面地址</span><span class="v mono">' + esc(location.href) + '</span></div>' +
+        '<div><span class="k">在线状态</span><span class="v">' + (navigator.onLine ? 'online' : 'offline') + '</span></div>' +
+        '<div><span class="k">浏览器</span><span class="v">' + esc(navigator.userAgent) + '</span></div></div>';
+    }
+    if (options && options.job) {
+      var job = options.job;
+      var lastLines = (job.lines || []).slice(-25).map(function (line) {
+        return '<div class="ln ' + esc(line.level) + '"><span class="tm">' + esc(line.time) + '</span><span class="tx">' + esc(line.text) + '</span></div>';
+      }).join('');
+      html += '<div class="diag-sub">任务日志：' + esc(job.title || '') + '</div><div class="job-log diag-job-log">' + (lastLines || '<div class="muted">暂无任务日志</div>') + '</div>';
+    }
+    body.innerHTML = html;
+  }
+
+  function openDiagnosticsModal(options) {
+    options = options || {};
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">' + esc(options.title || '服务异常诊断') + '</h3>' +
+      '<span class="muted small">问题、日志与解决方案；可随时关闭</span><button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body" id="diagBody"><div class="loading-box"><span class="spinner"></span>正在收集诊断信息…</div></div>' +
+      '<div class="modal-foot">' +
+      '<button class="btn ghost" id="diagRetry">重试连接</button>' +
+      '<button class="btn ghost" id="diagCopy">复制诊断信息</button>' +
+      '<button class="btn ghost" id="diagDownload">下载诊断报告</button>' +
+      '<button class="btn ghost" id="diagOpenLog">打开日志目录</button>' +
+      '<button class="btn primary" data-close>关闭</button></div>',
+      { wide: true }
+    );
+    var currentReport = null;
+    var currentError = null;
+    api('/api/diagnostics', { timeoutMs: 5000 }).then(function (report) {
+      currentReport = report;
+      renderDiagnosticsBody(options, report, null);
+    }).catch(function (err) {
+      currentError = err;
+      renderDiagnosticsBody(options, null, err);
+    });
+    document.getElementById('diagRetry').onclick = function () {
+      toast('正在重新检测本地服务…', 'info');
+      closeModal();
+      checkHealth(1).then(function () { loadPage(state.page || 'home'); }).catch(function () { /* 诊断弹窗会提示 */ });
+    };
+    document.getElementById('diagCopy').onclick = function () {
+      var text = formatDiagnosticsClient(currentReport, {
+        summary: options.summary,
+        error: currentError ? currentError.message : '',
+        job: options.job
+      });
+      copyText(text).then(function (ok) { toast(ok ? '诊断信息已复制到剪贴板' : '复制失败，请手动选择日志文本复制', ok ? 'success' : 'warn'); });
+    };
+    document.getElementById('diagDownload').onclick = function () { window.open('/api/diagnostics/export', '_blank'); };
+    document.getElementById('diagOpenLog').onclick = function () {
+      api('/api/diagnostics/open-log', { method: 'POST', body: {}, timeoutMs: 5000 }).then(function (res) {
+        toast(res.opened ? ('已打开日志目录：' + res.path) : ('无法自动打开：' + (res.error || res.path)), res.opened ? 'success' : 'warn');
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+  }
+
+  function checkHealth(retries) {
+    return api('/api/health', { timeoutMs: 4000 }).then(function (info) {
+      var ver = document.getElementById('versionLabel');
+      if (ver) ver.textContent = 'v' + info.version + ' · 本地控制台' + (info.port ? ' · 端口 ' + info.port : '');
+      var st = document.getElementById('sideStatus');
+      if (st) {
+        st.textContent = '服务运行中 · 仅本机可访问';
+        st.classList.remove('conn-bad');
+        st.onclick = null;
+      }
+      state.diagAutoShown = false;
+      return info;
+    }).catch(function (err) {
+      if (retries > 0) {
+        return new Promise(function (resolve) { setTimeout(resolve, 800); }).then(function () { return checkHealth(retries - 1); });
+      }
+      var st = document.getElementById('sideStatus');
+      if (st) {
+        st.textContent = '连接异常 · 点击查看诊断';
+        st.classList.add('conn-bad');
+        st.onclick = function () { openDiagnosticsModal({ title: '无法连接本地服务', summary: err.message }); };
+      }
+      if (!state.diagAutoShown) {
+        state.diagAutoShown = true;
+        openDiagnosticsModal({ title: '无法连接本地服务', summary: err.message });
+      }
+      throw err;
+    });
   }
 
   /* ------------------------------------------------------------ 启动 */
@@ -1737,10 +2081,7 @@
       }
       if (page !== state.page || !state.data[page]) loadPage(page);
     });
-    api('/api/health').then(function (info) {
-      document.getElementById('versionLabel').textContent = 'v' + info.version + ' · 本地控制台';
-      document.getElementById('sideStatus').textContent = '服务运行中 · 仅本机可访问';
-    }).catch(function () { document.getElementById('sideStatus').textContent = '无法连接本地服务'; });
+    checkHealth(1).catch(function () { /* 连接异常时诊断弹窗已给出提示 */ });
     refreshJobs();
     var parsedInit = parseHash();
     var initial = PAGE_TITLES[parsedInit.page] ? parsedInit.page : 'home';

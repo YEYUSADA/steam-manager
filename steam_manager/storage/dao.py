@@ -795,6 +795,82 @@ class LaunchDAO:
         ).fetchall()
 
 
+class SteamPyDAO:
+    """steampy_prices 表：第三方 SteamPY 价格缓存（按 AppID 一条）。"""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    @staticmethod
+    def _row(row: sqlite3.Row) -> Dict[str, Any]:
+        data = dict(row)
+        data["found"] = bool(data.get("found"))
+        return data
+
+    def get(self, appid: int) -> Optional[Dict[str, Any]]:
+        """读取单个 AppID 的 SteamPY 价格缓存。"""
+        row = self.db.conn.execute(
+            "SELECT * FROM steampy_prices WHERE appid = ?", (int(appid),)
+        ).fetchone()
+        return self._row(row) if row is not None else None
+
+    def all(self) -> Dict[int, Dict[str, Any]]:
+        """返回全部缓存：``{appid: row}``。"""
+        rows = self.db.conn.execute("SELECT * FROM steampy_prices").fetchall()
+        return {int(r["appid"]): self._row(r) for r in rows}
+
+    def upsert(
+        self,
+        appid: int,
+        *,
+        sub_id: Optional[str] = None,
+        price_kind: str = "subid",
+        key_price: Optional[float] = None,
+        market_price: Optional[float] = None,
+        dai_price: Optional[float] = None,
+        game_id: Optional[str] = None,
+        found: bool = False,
+        message: str = "",
+        sub_checked_at: Optional[str] = None,
+        fetched_at: Optional[str] = None,
+    ) -> None:
+        """写入/更新一个 AppID 的 SteamPY 价格缓存。"""
+        ts = fetched_at or now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO steampy_prices
+                    (appid, sub_id, price_kind, key_price, market_price, dai_price, game_id,
+                     found, message, sub_checked_at, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(appid) DO UPDATE SET
+                    sub_id = excluded.sub_id,
+                    price_kind = excluded.price_kind,
+                    key_price = excluded.key_price,
+                    market_price = excluded.market_price,
+                    dai_price = excluded.dai_price,
+                    game_id = excluded.game_id,
+                    found = excluded.found,
+                    message = excluded.message,
+                    sub_checked_at = excluded.sub_checked_at,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    int(appid),
+                    str(sub_id) if sub_id else None,
+                    price_kind or "subid",
+                    key_price,
+                    market_price,
+                    dai_price,
+                    str(game_id) if game_id else None,
+                    1 if found else 0,
+                    message or "",
+                    sub_checked_at,
+                    ts,
+                ),
+            )
+
+
 class SettingsDAO:
     """settings 表（键值 JSON）：保存家庭组等可在 CLI 中维护的运行时设置。"""
 
@@ -852,6 +928,7 @@ class Repositories:
         self.library = LibraryDAO(db)
         self.app_names = AppNameDAO(db)
         self.app_meta = AppMetaDAO(db)
+        self.steampy = SteamPyDAO(db)
         self.audit = AuditDAO(db)
         self.launches = LaunchDAO(db)
         self.settings = SettingsDAO(db)

@@ -111,6 +111,21 @@ CREATE TABLE IF NOT EXISTS app_meta (
     updated_at TEXT NOT NULL
 );
 
+-- SteamPY（steampy.com）第三方价格缓存：CDK 最低价 / 代购价 / 市场价（人民币元）
+CREATE TABLE IF NOT EXISTS steampy_prices (
+    appid INTEGER PRIMARY KEY,
+    sub_id TEXT,
+    price_kind TEXT NOT NULL DEFAULT 'subid',
+    key_price REAL,
+    market_price REAL,
+    dai_price REAL,
+    game_id TEXT,
+    found INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    sub_checked_at TEXT,
+    fetched_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,

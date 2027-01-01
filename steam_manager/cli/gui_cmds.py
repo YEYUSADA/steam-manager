@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import sys
+import threading
+import time
 import webbrowser
 from datetime import date
 from pathlib import Path
@@ -19,7 +22,8 @@ import typer
 from steam_manager.cli import ui
 from steam_manager.cli.context import AppContext
 from steam_manager.config import Config
-from steam_manager.gui.server import create_gui_server
+from steam_manager.gui import diagnostics as gui_diagnostics
+from steam_manager.gui.server import GuiServer, create_gui_server
 
 logger = logging.getLogger(__name__)
 
@@ -85,28 +89,111 @@ def _ctx(ctx: typer.Context) -> AppContext:
     return obj
 
 
+def _is_address_in_use(exc: OSError) -> bool:
+    """判断 OSError 是否属于端口已被占用（Windows 10048 / POSIX EADDRINUSE）。"""
+    winerror = getattr(exc, "winerror", None)
+    error_no = getattr(exc, "errno", None)
+    return winerror in (10048, 10013) or error_no in (errno.EADDRINUSE, errno.EACCES)
+
+
+def create_gui_server_with_fallback(
+    config_path: Path | None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    max_attempts: int = 10,
+) -> tuple[GuiServer, bool]:
+    """创建 GUI 服务；端口被占用时自动尝试后续端口（最多 max_attempts 个）。
+
+    Args:
+        config_path: 配置文件路径
+        host: 监听地址
+        port: 起始端口（0 表示由系统分配，不做回退）
+        max_attempts: 最多尝试的端口数（含起始端口）
+
+    Returns:
+        ``(server, port_changed)``；``port_changed=True`` 表示起始端口被占用已自动换端口。
+
+    Raises:
+        OSError: 所有候选端口均无法监听时抛出最后一次错误。
+    """
+    if port <= 0:
+        return create_gui_server(config_path, host=host, port=port), False
+    last_exc: OSError | None = None
+    for offset in range(max(1, int(max_attempts))):
+        candidate = port + offset
+        if candidate > 65535:
+            break
+        try:
+            return create_gui_server(config_path, host=host, port=candidate), offset > 0
+        except OSError as exc:
+            last_exc = exc
+            if not _is_address_in_use(exc):
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def gui_command(
     ctx: typer.Context,
     host: str = typer.Option("127.0.0.1", "--host", help="监听地址（默认仅本机可访问，不建议改成 0.0.0.0）"),
-    port: int = typer.Option(8765, "--port", help="监听端口；0 表示自动分配"),
+    port: int = typer.Option(8765, "--port", help="监听端口；0 表示自动分配；被占用时自动顺延尝试后续端口"),
     browser: bool = typer.Option(True, "--browser/--no-browser", help="启动后自动用默认浏览器打开界面"),
 ) -> None:
     """打开可视化界面（愿望单汇总 / 游戏库 / 商店 / 账号 / 汇率 / 设置，浏览器中操作）。"""
     app_ctx = _ctx(ctx)
     log_path = setup_gui_logging(app_ctx.config.path)
     try:
-        server = create_gui_server(app_ctx.config.path, host=host, port=port)
+        server, port_changed = create_gui_server_with_fallback(app_ctx.config.path, host=host, port=port)
     except OSError as exc:
         ui.error(f"无法监听 {host}:{port}（{exc}）；请换一个端口重试：steam-manager gui --port 8766")
         logger.error("监听 %s:%s 失败：%s", host, port, exc)
         raise typer.Exit(code=1)
+    if port_changed:
+        actual_port = server.server_address[1]
+        logger.warning("端口 %s 已被占用，已自动改用 %s", port, actual_port)
+        ui.warn(f"端口 {port} 已被占用，已自动改用 {actual_port}")
     url = server.url
     server.start_gateway()
+    # 每天首次启动/访问：后台校验各账号登录态与信息可获取性（不阻塞启动）
+    check_started = server.session_guard.start_async()
     ui.ok(f"可视化管理界面已启动：{url}")
     ui.info("请在浏览器中操作；保持本窗口开启，关闭本窗口或按 Ctrl+C 结束服务。")
     logger.info("GUI 服务已启动：%s（商店网关：%s）", url, server.store_gateway.origin)
     if log_path is not None:
         logger.info("后台详细日志（带时间戳）：%s", log_path)
+    if check_started:
+        logger.info("每日账号状态校验已在后台开始（当天只校验一次）")
+    # 启动自检：在后台线程等待 serve_forever 开始监听后再直连 /api/health 并检查代理配置
+    config_path = app_ctx.config.path
+
+    def _self_check_worker() -> None:
+        time.sleep(0.4)
+        try:
+            report = gui_diagnostics.collect_diagnostics(config_path, server=server)
+        except Exception as exc:  # noqa: BLE001 - 自检失败不影响服务
+            logger.warning("启动自检失败：%s", exc)
+            return
+        for warning in report.get("warnings", []):
+            logger.warning("启动自检：%s", warning)
+            ui.warn(f"启动自检：{warning}")
+        for suggestion in report.get("suggestions", [])[:2]:
+            ui.info(f"提示：{suggestion}")
+        health = (report.get("service") or {}).get("health") or {}
+        if health.get("ok"):
+            logger.info(
+                "启动自检：本地服务可达（%s，%.1f ms）",
+                health.get("url") or url,
+                float(health.get("latency_ms") or 0.0),
+            )
+        else:
+            logger.warning(
+                "启动自检：本地服务未能直连（%s：%s）；请确认下方显示的服务地址可访问",
+                health.get("url") or url,
+                health.get("error") or health.get("status"),
+            )
+
+    threading.Thread(target=_self_check_worker, name="gui-startup-selfcheck", daemon=True).start()
     if browser:
         try:
             webbrowser.open(url)

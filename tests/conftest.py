@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 
 from steam_manager.steam_api.endpoints import AppMeta, StoreApi  # noqa: E402
 from steam_manager.steam_api.ratelimit import RetryPolicy  # noqa: E402
+from steam_manager.steampy.service import SteampySyncReport  # noqa: E402
 from steam_manager.storage.dao import Repositories  # noqa: E402
 from steam_manager.storage.db import Database  # noqa: E402
 
@@ -23,6 +24,31 @@ def _offline_app_meta(monkeypatch: pytest.MonkeyPatch) -> None:
     """默认离线返回 AppMeta/空元数据，避免愿望单同步测试触发真实 Steam DLC 元数据请求。"""
     monkeypatch.setattr(StoreApi, "get_app_meta", lambda self, appid: AppMeta(int(appid)))
     monkeypatch.setattr(StoreApi, "get_items_meta", lambda self, appids, **kw: {})
+
+
+@pytest.fixture(autouse=True)
+def _offline_steampy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """愿望单同步任务里的 SteamPY 价格同步默认替换为离线桩（真实逻辑在 test_steampy.py 单测）。"""
+    from steam_manager.gui import jobs as gui_jobs
+
+    monkeypatch.setattr(
+        gui_jobs,
+        "sync_steampy_prices",
+        lambda ctx, appids, **kw: SteampySyncReport(enabled=True, total=len(list(appids))),
+    )
+
+
+@pytest.fixture()
+def gui_server(tmp_path):
+    """带预置三账号数据的 GUI 服务（复用 test_gui.Fixture 的数据，供跨模块测试使用）。"""
+    from steam_manager.gui.server import create_gui_server
+    from tests.test_gui import Fixture
+
+    fx = Fixture(tmp_path)
+    srv = create_gui_server(fx.config_path, host="127.0.0.1", port=0).start_background()
+    srv.fixture = fx  # type: ignore[attr-defined]
+    yield srv
+    srv.close()
 
 
 @pytest.fixture()

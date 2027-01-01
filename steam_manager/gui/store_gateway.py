@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -61,6 +62,17 @@ class StoreGateway(ThreadingHTTPServer):
         super().__init__((host, port), StoreGatewayHandler)
         self._thread: Optional[threading.Thread] = None
         self._closed = False
+
+    def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: N802 - 基类接口
+        """商店页资源较多，浏览器主动断开属正常现象，不打印异常堆栈。"""
+        exc_type, exc_value, _ = sys.exc_info()
+        if isinstance(
+            exc_value,
+            (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError, ConnectionError),
+        ):
+            logger.debug("商店网关连接已中断（客户端关闭，可忽略）：%s", exc_type.__name__ if exc_type else "ConnectionError")
+            return
+        logger.exception("商店网关请求异常：%s", client_address)
 
     @property
     def origin(self) -> str:

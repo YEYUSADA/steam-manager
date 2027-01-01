@@ -7,11 +7,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from steam_manager import __version__
+from steam_manager.auth.session_guard import SESSION_CHECK_KEY, today_iso
 from steam_manager.cli.context import AppContext
 from steam_manager.library.aliases import expand_aliases
 from steam_manager.library.resolver import SOURCE_LABELS
 from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS, minor_unit_exponent
 from steam_manager.steam_api.errors import SteamError
+from steam_manager.steampy.client import CDK_DETAIL_URL, HOT_GAME_DETAIL_URL
+from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY
 from steam_manager.storage.db import now_iso
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
 
@@ -59,6 +62,92 @@ def format_base_price(symbol: str, value: Optional[float]) -> str:
 def image_urls(appid: int) -> Dict[str, str]:
     """返回某游戏各尺寸图片的本地代理地址（/api/image/<appid>/<type>）。"""
     return {kind: f"/api/image/{int(appid)}/{kind}" for kind in IMAGE_TYPES}
+
+
+# ---------------------------------------------------------------------- SteamPY 价格
+def steampy_config(ctx: AppContext) -> Dict[str, Any]:
+    """SteamPY 模块的生效配置（开关、低价 Key 阈值比例、缓存时长）。"""
+    raw_ratio = ctx.config.get("steampy.low_price_ratio", 0.70)
+    try:
+        ratio = float(raw_ratio)
+    except (TypeError, ValueError):
+        ratio = 0.70
+    ratio = min(max(ratio, 0.05), 0.99)
+    return {
+        "enabled": bool(ctx.config.get("steampy.enabled", True)),
+        "low_price_ratio": round(ratio, 4),
+        "cache_hours": float(ctx.config.get("steampy.cache_hours", 24) or 24),
+    }
+
+
+def cny_per_base(ctx: AppContext) -> Optional[float]:
+    """1 单位基准货币 = X 人民币（用于把 SteamPY 的人民币价格换算为基准货币）。
+
+    Returns:
+        汇率（基准 CNY 时为 1.0）；缺少汇率且基准不是 CNY 时返回 None。
+    """
+    base = base_currency(ctx)
+    if base == "CNY":
+        return 1.0
+    today = date.today().isoformat()
+    for row in ctx.repos.rates.rates_for_date(base, today):
+        if str(getattr(row, "quote", "")).upper() == "CNY":
+            return float(row.rate)
+    stale = ctx.repos.rates.latest_for_quote(base, "CNY")
+    return float(stale.rate) if stale is not None else None
+
+
+def _steampy_payload(
+    row: Optional[Dict[str, Any]],
+    *,
+    min_price: Optional[float],
+    cny_rate: Optional[float],
+    ratio: float,
+) -> Optional[Dict[str, Any]]:
+    """把 SteamPY 缓存行整理为愿望单卡片使用的结构（含与当前最低价的比较）。"""
+    if not row:
+        return None
+    found = bool(row.get("found"))
+    key_cny = row.get("key_price")
+    dai_cny = row.get("dai_price")
+    market_cny = row.get("market_price")
+
+    def _base(value: Any) -> Optional[float]:
+        if value is None or not cny_rate:
+            return None
+        return round(float(value) / cny_rate, 2)
+
+    key_base = _base(key_cny)
+    dai_base = _base(dai_cny)
+    market_base = _base(market_cny)
+    current = float(min_price) if min_price is not None else None
+    is_cheaper = bool(found and key_base is not None and current is not None and key_base < current - 0.005)
+    is_low_key = bool(is_cheaper and current and current > 0 and key_base <= current * ratio + 1e-9)
+    discount_pct: Optional[int] = None
+    if is_cheaper and current and current > 0 and key_base is not None:
+        discount_pct = int(round((1 - key_base / current) * 100))
+    game_id = row.get("game_id")
+    return {
+        "found": found,
+        "message": row.get("message") or "",
+        "key_price_cny": key_cny,
+        "dai_price_cny": dai_cny,
+        "market_price_cny": market_cny,
+        "key_price": key_base,
+        "dai_price": dai_base,
+        "market_price": market_base,
+        "is_cheaper": is_cheaper,
+        "is_low_key": is_low_key,
+        "discount_pct": discount_pct,
+        "ratio": ratio,
+        "threshold_pct": int(round(ratio * 100)),
+        "key_ratio_pct": int(round(key_cny / current * 100)) if (key_cny is not None and current) else None,
+        "sub_id": row.get("sub_id"),
+        "game_id": game_id,
+        "url": CDK_DETAIL_URL.format(game_id=game_id) if game_id else "",
+        "hot_url": HOT_GAME_DETAIL_URL.format(game_id=game_id) if game_id else "",
+        "fetched_at": row.get("fetched_at") or "",
+    }
 
 
 def format_local_price(currency: Optional[str], price_minor: Optional[int]) -> str:
@@ -111,6 +200,13 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
             owned_by_appid.setdefault(game.appid, []).append(labels[game.account_id])
     symbol = base_symbol(ctx)
     base = base_currency(ctx)
+    py_cfg = steampy_config(ctx)
+    py_enabled = bool(py_cfg["enabled"])
+    py_ratio = float(py_cfg["low_price_ratio"])
+    py_rows = ctx.repos.steampy.all() if py_enabled else {}
+    py_cny_rate = cny_per_base(ctx) if py_enabled else None
+    py_last = ctx.repos.settings.get_json(STEAMPY_LAST_SYNC_KEY) if py_enabled else None
+    py_found = py_cheaper = py_low_key = 0
 
     games: List[Dict[str, Any]] = []
     add_count = 0
@@ -169,6 +265,18 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
         ]
         add_count += sum(1 for a in actions if a["action"] == ACTION_ADD)
         remove_count += sum(1 for a in actions if a["action"] == ACTION_REMOVE)
+        py_payload = (
+            _steampy_payload(py_rows.get(appid), min_price=min_price, cny_rate=py_cny_rate, ratio=py_ratio)
+            if py_enabled
+            else None
+        )
+        if py_payload:
+            if py_payload["found"]:
+                py_found += 1
+            if py_payload["is_cheaper"]:
+                py_cheaper += 1
+            if py_payload["is_low_key"]:
+                py_low_key += 1
         games.append(
             {
                 "appid": appid,
@@ -186,6 +294,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
                 "is_unowned_dlc": appid in protected_ids,
                 "owned_by": sorted(set(owned_by_appid.get(appid, []))),
                 "base_price_text": format_base_price(symbol, min_price),
+                "steampy": py_payload,
             }
         )
 
@@ -222,8 +331,20 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
             "accounts": len(accounts),
             "in_wishlist_total": sum(len(g["in_wishlist_accounts"]) for g in games),
             "targets_total": sum(len(g["target_accounts"]) for g in games),
+            "steampy_found": py_found,
+            "steampy_cheaper": py_cheaper,
+            "steampy_low_key": py_low_key,
         },
         "last_scanned": last_scanned,
+        "steampy": {
+            "enabled": py_enabled,
+            "low_price_ratio": py_ratio,
+            "threshold_pct": int(round(py_ratio * 100)),
+            "found": py_found,
+            "cheaper": py_cheaper,
+            "low_key": py_low_key,
+            "last_sync": (py_last.get("at") if isinstance(py_last, dict) else "") or "",
+        },
         "audit": audit,
     }
 
@@ -353,6 +474,8 @@ def _launch_candidates(game: Dict[str, Any], appid: int) -> List[Dict[str, Any]]
 # ---------------------------------------------------------------------- 账号
 def build_accounts(ctx: AppContext) -> Dict[str, Any]:
     """账号列表及凭据/缓存概况（绝不返回凭据明文）。"""
+    session = ctx.repos.settings.get_json(SESSION_CHECK_KEY) or {}
+    session_items = session.get("items") if isinstance(session.get("items"), dict) else {}
     rows: List[Dict[str, Any]] = []
     for account in ctx.repos.accounts.list_all():
         meta = _account_meta(account)
@@ -364,6 +487,7 @@ def build_accounts(ctx: AppContext) -> Dict[str, Any]:
                     "has_cookie": secrets.has_store_session(),
                     "has_shared_secret": bool(secrets.shared_secret),
                     "has_api_key": bool(secrets.web_api_key),
+                    "has_password": bool(secrets.password),
                 }
             )
         except Exception as exc:  # noqa: BLE001 - VaultError 等解密问题只影响展示
@@ -372,9 +496,21 @@ def build_accounts(ctx: AppContext) -> Dict[str, Any]:
                     "has_cookie": False,
                     "has_shared_secret": False,
                     "has_api_key": False,
+                    "has_password": False,
                     "secret_error": str(exc),
                 }
             )
+        item = session_items.get(account.label) if isinstance(session_items.get(account.label), dict) else {}
+        meta.update(
+            {
+                "session_status": item.get("store_status") or ("unknown" if meta.get("has_cookie") else "missing"),
+                "session_message": item.get("store_message") or "",
+                "session_checked_at": item.get("checked_at") or "",
+                "api_key_status": item.get("api_key_status") or ("unknown" if meta.get("has_api_key") else "missing"),
+                "api_key_message": item.get("api_key_message") or "",
+                "needs_relogin": bool(item.get("needs_relogin", False)),
+            }
+        )
         direct_count, family_count = ctx.repos.library.count_by_account(account.id)
         meta.update(
             {
@@ -384,7 +520,17 @@ def build_accounts(ctx: AppContext) -> Dict[str, Any]:
             }
         )
         rows.append(meta)
-    return {"generated_at": now_iso(), "accounts": rows}
+    return {
+        "generated_at": now_iso(),
+        "accounts": rows,
+        "session_check": {
+            "date": session.get("date") or "",
+            "checked_at": session.get("checked_at") or "",
+            "summary": session.get("summary") if isinstance(session.get("summary"), dict) else None,
+            "today": today_iso(),
+            "running": False,
+        },
+    }
 
 
 # ---------------------------------------------------------------------- 汇率
@@ -475,6 +621,7 @@ def build_config(ctx: AppContext) -> Dict[str, Any]:
             "probe_missing_accounts": bool(ctx.config.get("wishlist.probe_missing_accounts", True)),
         },
         "steam_api": {"language": str(ctx.config.get("steam_api.language", "schinese"))},
+        "steampy": steampy_config(ctx),
         "exchange": {
             "base_currency": base_currency(ctx),
             "base_symbol": base_symbol(ctx),

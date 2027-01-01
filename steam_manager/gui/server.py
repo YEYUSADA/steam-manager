@@ -12,11 +12,14 @@ import io
 import json
 import logging
 import mimetypes
+import os
 import re
+import socket
 import sqlite3
 import sys
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
@@ -36,6 +39,7 @@ from steam_manager.auth.password_login import (
     SteamPasswordLogin,
     build_cookie_http_client,
 )
+from steam_manager.auth.session_guard import SessionGuard
 from steam_manager.auth.steam_guard import SteamGuardError, validate_shared_secret
 from steam_manager.auth.vault import VaultError
 from steam_manager.auth.web_login import SteamWebLogin, WebLoginError
@@ -49,6 +53,7 @@ from steam_manager.cli.context import AppContext
 from steam_manager.cli.login_web import LoginTarget, QrLoginOrchestrator, build_login_http_client
 from steam_manager.config import Config
 from steam_manager.gui import data as gui_data
+from steam_manager.gui import diagnostics as gui_diagnostics
 from steam_manager.gui.images import ImageCache, ImageNotFound
 from steam_manager.gui.jobs import (
     JobBusyError,
@@ -332,13 +337,16 @@ class PasswordLoginController:
             create_api_key = bool(body.get("create_api_key", False))
             api_key_domain = str(body.get("api_key_domain") or DEFAULT_API_KEY_DOMAIN).strip()
             save_password = bool(body.get("save_password", False))
+            use_saved_password = bool(body.get("use_saved_password", False))
             try:
                 timeout = float(body.get("timeout", 90.0))
             except (TypeError, ValueError) as exc:
                 raise ValueError("timeout 必须是数字") from exc
 
-            if not password:
+            if not password and not use_saved_password:
                 raise ValueError("请输入 Steam 密码")
+            if use_saved_password and not label:
+                raise ValueError("使用已保存密码登录时必须指定账号别名")
             if not label and not account_name:
                 raise ValueError("请提供账号别名（已有账号）或 Steam 登录名")
             if shared_secret:
@@ -375,6 +383,7 @@ class PasswordLoginController:
                     api_key_domain,
                     save_password,
                     timeout,
+                    use_saved_password,
                 ),
             )
             self._thread.start()
@@ -392,11 +401,27 @@ class PasswordLoginController:
         api_key_domain: str,
         save_password: bool,
         timeout: float,
+        use_saved_password: bool = False,
     ) -> None:
         client: Optional[httpx.Client] = None
         ctx: Optional[AppContext] = None
         try:
             ctx = self._quiet_ctx()
+            # 复用已保存的密码 / shared_secret：登录态过期后可直接用已保存密码重新登录（无需扫码/重输密码）
+            saved_secrets = None
+            if label:
+                existing_account = ctx.repos.accounts.get_by_label(label)
+                if existing_account is not None:
+                    try:
+                        saved_secrets = ctx.secrets.get(existing_account.id)
+                    except Exception:  # noqa: BLE001 - 凭据解密失败按未保存处理
+                        saved_secrets = None
+            if use_saved_password and not password:
+                if saved_secrets is None or not saved_secrets.password:
+                    raise ValueError("该账号尚未保存密码，请在登录窗口手动输入 Steam 密码")
+                password = saved_secrets.password
+            if not shared_secret and saved_secrets is not None and saved_secrets.shared_secret:
+                shared_secret = saved_secrets.shared_secret
             account_name = account_name or self._existing_login_name(ctx, label)
             if not account_name:
                 raise ValueError("未能确定 Steam 登录名，请显式填写")
@@ -480,11 +505,42 @@ class GuiServer(ThreadingHTTPServer):
     """带任务管理器 / 登录控制器 / 图片缓存 / 配置路径的 HTTP 服务器。"""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 上 SO_REUSEADDR 允许第二个进程静默绑定已被占用的端口（请求会被旧进程接走导致假死）；
+    # 只在 POSIX 启用，并在 Windows 上用 SO_EXCLUSIVEADDRUSE 独占端口，端口被占时立即报错。
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: N802 - 基类接口
+        """客户端主动断开（浏览器刷新/关闭连接）属正常现象，只记一行日志，不打印堆栈。
+
+        注意：socketserver 实际调用的是**服务器**的 ``handle_error``（不是请求处理器的），
+        因此必须定义在 GuiServer 上才能抑制 WinError 10053 之类的 traceback。
+        """
+        exc_type, exc_value, _ = sys.exc_info()
+        if isinstance(
+            exc_value,
+            (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError, ConnectionError),
+        ):
+            logger.info(
+                "连接已中断（客户端关闭请求，可忽略）：%s — %s",
+                exc_type.__name__ if exc_type else "ConnectionError",
+                exc_value,
+            )
+            return
+        logger.exception("处理客户端请求时发生异常：%s", client_address)
 
     def __init__(self, config_path: Optional[Path], host: str = "127.0.0.1", port: int = 8765) -> None:
         self.config_path = Path(config_path) if config_path is not None else None
+        self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.jobs = JobManager(self.config_path)
+        self.session_guard = SessionGuard(self.config_path)
         self.login = LoginController(self.config_path)
         self.password_login = PasswordLoginController(self.config_path)
         self.images = ImageCache(self.config_path)
@@ -522,7 +578,11 @@ class GuiServer(ThreadingHTTPServer):
     def close(self) -> None:
         """关闭服务线程并释放资源。"""
         try:
-            self.shutdown()
+            # 仅当 serve_forever 线程仍在运行时调用 shutdown()；从未启动（或已退出）的服务
+            # 调用 shutdown() 会永久阻塞等待 __is_shut_down 事件。
+            thread = getattr(self, "_serve_thread", None)
+            if thread is not None and thread.is_alive():
+                self.shutdown()
         finally:
             self.server_close()
             try:
@@ -538,6 +598,10 @@ class GuiServer(ThreadingHTTPServer):
                 pass
             try:
                 self.password_login.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.session_guard.wait(0.5)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -633,6 +697,29 @@ def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[st
     if "install_path" in body:
         cfg.set("steam.install_path", str(body.get("install_path") or "").strip(), save=False)
         changed.append("steam.install_path")
+    if "steampy_enabled" in body:
+        cfg.set("steampy.enabled", bool(body.get("steampy_enabled")), save=False)
+        changed.append("steampy.enabled")
+    if "steampy_low_ratio" in body:
+        try:
+            ratio = float(body.get("steampy_low_ratio"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("SteamPY 低价 Key 阈值必须是数字（百分比，例如 70）") from exc
+        if ratio > 1.5:  # 兼容直接提交 70 表示 70%
+            ratio = ratio / 100.0
+        if not (0.05 <= ratio <= 0.99):
+            raise ValueError("SteamPY 低价 Key 阈值需在 5% ~ 99% 之间（默认 70%）")
+        cfg.set("steampy.low_price_ratio", round(ratio, 4), save=False)
+        changed.append("steampy.low_price_ratio")
+    if "steampy_cache_hours" in body:
+        try:
+            hours = float(body.get("steampy_cache_hours"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("SteamPY 缓存时长必须是数字（小时）") from exc
+        if not (0 <= hours <= 720):
+            raise ValueError("SteamPY 缓存时长需在 0 ~ 720 小时之间")
+        cfg.set("steampy.cache_hours", round(hours, 2), save=False)
+        changed.append("steampy.cache_hours")
     base_changed = False
     if "base_currency" in body:
         base = str(body.get("base_currency") or "").strip().upper()
@@ -686,19 +773,6 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             message = " ".join(str(a) for a in args)
         logger.debug("HTTP %s %s", self.command, message)
 
-    def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: N802 - 基类接口
-        """客户端主动断开（如浏览器刷新/关闭连接）属正常现象，不打印异常堆栈。"""
-        exc_type, exc_value, _ = sys.exc_info()
-        if isinstance(exc_value, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
-            logger.info(
-                "连接已中断（客户端关闭请求，可忽略）：%s %s — %s: %s",
-                getattr(request, "command", "?"),
-                getattr(request, "path", "?"),
-                exc_type.__name__ if exc_type else "ConnectionError",
-                exc_value,
-            )
-            return
-        logger.exception("处理客户端请求时发生异常：%s %s", getattr(request, "command", "?"), getattr(request, "path", "?"))
 
     # ------------------------------------------------------------------ 基础输出
     def _send_bytes(
@@ -791,7 +865,36 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_get_api(self, path: str, query: Dict[str, List[str]]) -> None:
         if path == "/api/health":
-            self._send_json({"ok": True, "version": __version__})
+            self._send_json(
+                {
+                    "ok": True,
+                    "version": __version__,
+                    "pid": os.getpid(),
+                    "port": self.server.server_address[1],
+                    "gateway_port": self.server.store_gateway.server_address[1],
+                    "started_at": self.server.started_at,
+                }
+            )
+            return
+        if path == "/api/accounts":
+            with _quiet_context(self.server.config_path) as ctx:
+                payload = gui_data.build_accounts(ctx)
+            payload["session_check"]["running"] = self.server.session_guard.running
+            self._send_json(payload)
+            return
+        if path == "/api/diagnostics":
+            self._send_json(gui_diagnostics.collect_diagnostics(self.server.config_path, server=self.server))
+            return
+        if path == "/api/diagnostics/export":
+            report = gui_diagnostics.collect_diagnostics(self.server.config_path, server=self.server)
+            body = gui_diagnostics.format_diagnostics_text(report).encode("utf-8")
+            filename = f"steam-manager-diagnostics-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
+            self._send_bytes(
+                body,
+                "text/plain; charset=utf-8",
+                200,
+                extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
             return
         if path == "/api/jobs":
             self._send_json(
@@ -869,7 +972,6 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             ),
             "/api/wishlist": gui_data.build_wishlist,
             "/api/library": gui_data.build_library,
-            "/api/accounts": gui_data.build_accounts,
             "/api/rates": gui_data.build_rates,
             "/api/config": gui_data.build_config,
         }
@@ -916,6 +1018,16 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     result = _add_account(ctx, body)
                 logger.info("操作日志：添加账号 [%s]", result["account"]["label"])
                 self._send_json(result, 201)
+                return
+            if path == "/api/accounts/check-sessions":
+                force = bool(body.get("force"))
+                started = self.server.session_guard.start_async(force=force)
+                if started:
+                    logger.info("操作日志：开始校验账号登录状态（force=%s）", force)
+                self._send_json({"started": started, "running": True})
+                return
+            if path == "/api/diagnostics/open-log":
+                self._send_json(gui_diagnostics.open_log_dir(self.server.config_path))
                 return
             if path.startswith("/api/accounts/") and path.endswith("/enabled"):
                 label = unquote(path[len("/api/accounts/"):-len("/enabled")])

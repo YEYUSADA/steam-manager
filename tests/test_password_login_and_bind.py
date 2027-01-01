@@ -545,3 +545,75 @@ def test_gui_static_includes_password_login_ui(tmp_path, sample_loginusers):
         assert status == 200 and b".login-tabs" in css
     finally:
         srv.close()
+
+
+def test_gui_password_login_with_saved_password(tmp_path, sample_loginusers, monkeypatch):
+    """登录态过期后可用已保存的密码与 shared_secret 直接重新登录（无需扫码/重输密码）。"""
+    from steam_manager.gui.server import create_gui_server
+    from tests.test_gui import http_json
+
+    config_path = _config_with_steam(tmp_path, sample_loginusers)
+    ctx = AppContext.create(config_path)
+    account = ctx.repos.accounts.add(label="alt", steam_id64=SID, account_name="alice")
+    ctx.secrets.update(account.id, password="saved-pw", shared_secret="0123456789ABCDEF0123456789ABCDEF")
+    ctx.close()
+
+    captured: Dict[str, Any] = {}
+
+    def fake_login(self, account_name, password, **kwargs):
+        captured["password"] = password
+        captured["shared_secret"] = kwargs.get("shared_secret")
+        return _fake_login_result()
+
+    monkeypatch.setattr("steam_manager.gui.server.SteamPasswordLogin.login", fake_login)
+    monkeypatch.setattr(
+        "steam_manager.gui.server.AccountBinder",
+        lambda ctx, login=None: AccountBinder(ctx, _FakeLogin()),
+    )
+    srv = create_gui_server(config_path, host="127.0.0.1", port=0).start_background()
+    try:
+        # 空密码且不指定使用保存密码：仍要求输入
+        status, err = http_json(srv, "/api/login/password", method="POST", body={"label": "alt"})
+        assert status == 400 and "Steam 密码" in err["error"]
+        # 使用保存密码必须指定账号别名
+        status, err = http_json(srv, "/api/login/password", method="POST", body={"use_saved_password": True})
+        assert status == 400 and "账号别名" in err["error"]
+
+        status, st = http_json(
+            srv,
+            "/api/login/password",
+            method="POST",
+            body={"label": "alt", "use_saved_password": True, "auto_bind": True},
+        )
+        assert status == 200 and st["active"] is True
+        deadline = time.time() + 5
+        cur = st
+        while time.time() < deadline:
+            _, cur = http_json(srv, "/api/login/password/status")
+            if not cur["active"]:
+                break
+            time.sleep(0.05)
+        assert cur["error"] is None and cur["result"]["label"] == "alt"
+        assert captured["password"] == "saved-pw"
+        assert captured["shared_secret"] == "0123456789ABCDEF0123456789ABCDEF"
+
+        # 未保存密码的账号：明确提示且失败
+        ctx = AppContext.create(config_path)
+        ctx.repos.accounts.add(label="nopw", steam_id64="76561198000000009")
+        ctx.close()
+        status, _ = http_json(
+            srv,
+            "/api/login/password",
+            method="POST",
+            body={"label": "nopw", "use_saved_password": True},
+        )
+        assert status == 200
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, cur = http_json(srv, "/api/login/password/status")
+            if not cur["active"]:
+                break
+            time.sleep(0.05)
+        assert cur["error"] and "尚未保存密码" in cur["error"]
+    finally:
+        srv.close()
