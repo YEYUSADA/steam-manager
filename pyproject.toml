@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steam-manager"
-version = "0.7.5"
+version = "0.7.6"
 description = "steam游戏管家：多地区愿望单比价调度 + 多账号游戏库切换启动"
 readme = "README.md"
 requires-python = ">=3.9"

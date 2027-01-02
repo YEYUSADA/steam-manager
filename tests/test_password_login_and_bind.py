@@ -543,6 +543,8 @@ def test_gui_static_includes_password_login_ui(tmp_path, sample_loginusers):
         assert "记住密码" in text and "请牢记该账号的登录名与密码" in text
         assert "unifiedTabQr" in text and "unifiedTabPass" in text
         assert "passLabel" not in text and "passSecret" not in text and "passDomain" not in text
+        # 两种登录方式互不串台：显式点了账号密码登录时不会因后台扫码会话而弹出二维码
+        assert "if (want === 'password')" in text and "stopQrSilently" in text and "showQrStartError" in text
         status, css = http_json(srv, "/static/style.css")
         assert status == 200 and b".login-tabs" in css and b".login-remind" in css
     finally:

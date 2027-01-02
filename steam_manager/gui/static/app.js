@@ -1615,16 +1615,31 @@
     }).catch(function () { return null; });
   }
 
+  // 切换登录方式时，先静默停止另一种方式里仍在等待的会话，避免“点账号密码却弹出扫码”
+  function stopQrSilently() {
+    return api('/api/login/stop', { method: 'POST', body: {}, timeoutMs: 15000 }).catch(function () { return null; });
+  }
+  function stopPassSilently() {
+    return api('/api/login/password/stop', { method: 'POST', body: {}, timeoutMs: 15000 }).catch(function () { return null; });
+  }
+
   function openUnifiedLoginModal(preselected, tab) {
     stopLoginPoll();
     stopPassLoginPoll();
-    state.loginTab = tab || 'qr';
-    api('/api/login/status').then(function (qr) {
+    var want = tab === 'password' ? 'password' : 'qr';
+    state.loginTab = want;
+    if (want === 'password') {
+      // 明确点了「账号密码登录」：只看密码登录状态；若之前扫码还在等待，停止它并展示密码登录表单
       api('/api/login/password/status').then(function (pwd) {
-        if (qr.active) { showLoginQr(qr); return; }
         if (pwd.active || pwd.needs_code) { showPasswordLoginStatus(pwd); return; }
-        showLoginTab(state.loginTab);
-      });
+        showLoginTab('password');
+      }).catch(function (err) { toast(err.message, 'error'); });
+      return;
+    }
+    // 明确点了「扫码登录」：已有等待中的扫码会话就继续展示，否则新开一张二维码
+    api('/api/login/status').then(function (qr) {
+      if (qr.active) { showLoginQr(qr); return; }
+      showLoginTab('qr');
     }).catch(function (err) { toast(err.message, 'error'); });
   }
 
@@ -1643,25 +1658,36 @@
       '；下次登录时勾选「记住密码」可加密保存在本机，过期后直接复用。</div></div>';
   }
 
+  function showQrStartError(err) {
+    toast('无法开始扫码登录：' + err.message, 'error');
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' + loginTabsHtml('qr') + '<button class="modal-close" data-close>×</button></div>' +
+      '<div class="modal-body"><div class="cmp-error">无法开始扫码登录：' + esc(err.message) + '</div>' +
+      '<div class="muted small">请检查网络或代理设置后重试；也可以改用「账号密码登录」。</div></div>' +
+      '<div class="modal-foot"><button class="btn ghost" data-close>关闭</button><button class="btn primary" id="qrRetryBtn">重新生成二维码</button></div>'
+    );
+    document.getElementById('unifiedTabPass').onclick = function () { showLoginTab('password'); };
+    document.getElementById('qrRetryBtn').onclick = function () { showLoginTab('qr'); };
+  }
+
   function showLoginTab(tab) {
     stopLoginPoll();
     stopPassLoginPoll();
-    state.loginTab = tab;
-    if (tab === 'password') { showPasswordLoginForm(); return; }
-    // 扫码登录：无需预先选择账号，打开即生成二维码；扫码确认后自动识别账号并绑定
-    api('/api/login/start', { method: 'POST', body: {} })
-      .then(showLoginQr)
-      .catch(function (err) {
-        toast(err.message, 'error');
-        openModal(
-          '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' + loginTabsHtml('qr') + '<button class="modal-close" data-close>×</button></div>' +
-          '<div class="modal-body"><div class="cmp-error">无法开始扫码登录：' + esc(err.message) + '</div>' +
-          '<div class="muted small">请检查网络或代理设置后重试；也可以改用「账号密码登录」。</div></div>' +
-          '<div class="modal-foot"><button class="btn ghost" data-close>关闭</button><button class="btn primary" id="qrRetryBtn">重新生成二维码</button></div>'
-        );
-        document.getElementById('unifiedTabPass').onclick = function () { showLoginTab('password'); };
-        document.getElementById('qrRetryBtn').onclick = function () { showLoginTab('qr'); };
+    state.loginTab = tab === 'password' ? 'password' : 'qr';
+    if (state.loginTab === 'password') {
+      // 切到账号密码登录：先停掉仍在等待的扫码会话，再展示极简密码表单
+      stopQrSilently().then(function () { showPasswordLoginForm(); });
+      return;
+    }
+    // 切到扫码登录：先停掉仍在等待的密码登录，再复用已有二维码或新开一张
+    stopPassSilently().then(function () {
+      return api('/api/login/status').then(function (qr) {
+        if (qr.active) { showLoginQr(qr); return; }
+        return api('/api/login/start', { method: 'POST', body: {} })
+          .then(showLoginQr)
+          .catch(function (err) { showQrStartError(err); });
       });
+    }).catch(function (err) { toast(err.message, 'error'); });
   }
 
   function showPasswordLoginForm() {
