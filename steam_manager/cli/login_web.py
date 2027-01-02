@@ -205,10 +205,14 @@ class QrLoginOrchestrator:
         *,
         qr_timeout: float = 180.0,
         max_poll_errors: int = 3,
+        on_tokens: Optional[Callable[[LoginTarget, AuthTokens], None]] = None,
+        include_community: bool = False,
     ) -> None:
         self.targets = list(targets)
         self.login = login
         self.on_success = on_success
+        self.on_tokens = on_tokens
+        self.include_community = bool(include_community)
         self.qr_timeout = max(0.1, float(qr_timeout))
         self.max_poll_errors = max(1, int(max_poll_errors))
         self._lock = threading.Lock()
@@ -288,6 +292,10 @@ class QrLoginOrchestrator:
         with self._lock:
             self._items[index].update(changes)
 
+    def update_item(self, index: int, **changes: Any) -> None:
+        """公开的条目更新接口（供上层在识别出真实账号后回写别名/SteamID）。"""
+        self._update_item(index, **changes)
+
     def run(self) -> None:
         """顺序处理每个账号：生成二维码 → 等待确认 → 换取并保存 Cookie。"""
         try:
@@ -308,7 +316,12 @@ class QrLoginOrchestrator:
                     self._update_item(index, status="failed", message=detail)
                     continue
                 try:
-                    cookies = self.login.finalize_web_session(tokens)
+                    if self.on_tokens is not None:
+                        self.on_tokens(target, tokens)
+                    if self.include_community:
+                        cookies = self.login.finalize_web_session(tokens, include_community=True)
+                    else:
+                        cookies = self.login.finalize_web_session(tokens)
                     self.on_success(target, cookies)
                 except Exception as exc:  # noqa: BLE001 - 单个账号失败不阻断其它账号
                     logger.warning("账号 [%s] 授权后换取商店 Cookie 失败：%s", target.label, exc)

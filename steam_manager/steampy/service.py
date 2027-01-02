@@ -254,6 +254,11 @@ def sync_steampy_prices(
                 appid = futures[future]
                 status, options, error, price = future.result()
                 done += 1
+                if isinstance(price, SteamPyPrice) and price.auth_expired:
+                    # SteamPY 判定令牌已失效：清空内存缓存，用户重新登录后下次同步即可自动取到新令牌
+                    from steam_manager.steampy.browser_token import clear_access_token_cache
+
+                    clear_access_token_cache()
                 options_json = options_to_json(options)
                 if status == "no_package":
                     report.not_found += 1
@@ -291,8 +296,9 @@ def sync_steampy_prices(
                         sub_checked_at=now_text,
                         fetched_at=now_text,
                     )
-                    key_text = f"CDK ¥{price.key_price:.2f}" if price.key_price is not None else (
-                        f"代购 ¥{price.dai_price:.2f}" if price.dai_price is not None else "-"
+                    key_text = (
+                        f"CDK ¥{price.key_price:.2f}" if price.key_price is not None
+                        else (price.quotes_message or "无在售 CDK 报价")
                     )
                     if on_progress:
                         on_progress(

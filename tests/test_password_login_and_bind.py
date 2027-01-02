@@ -538,11 +538,13 @@ def test_gui_static_includes_password_login_ui(tmp_path, sample_loginusers):
         assert status == 200
         text = js.decode("utf-8")
         assert "账号密码登录" in text and "/api/login/password" in text
-        assert "授权自动获取并绑定账号信息" in text
-        assert "passDomain" in text and "Web API Key 域名" in text
+        # 极简密码登录：只需要登录名 + 密码，其余自动完成
+        assert "passName" in text and "passPwd" in text and "passSavePwd" in text
+        assert "记住密码" in text and "请牢记该账号的登录名与密码" in text
         assert "unifiedTabQr" in text and "unifiedTabPass" in text
+        assert "passLabel" not in text and "passSecret" not in text and "passDomain" not in text
         status, css = http_json(srv, "/static/style.css")
-        assert status == 200 and b".login-tabs" in css
+        assert status == 200 and b".login-tabs" in css and b".login-remind" in css
     finally:
         srv.close()
 
@@ -615,5 +617,60 @@ def test_gui_password_login_with_saved_password(tmp_path, sample_loginusers, mon
                 break
             time.sleep(0.05)
         assert cur["error"] and "尚未保存密码" in cur["error"]
+    finally:
+        srv.close()
+
+
+def test_gui_password_login_shows_progress_in_job_queue(tmp_path, sample_loginusers, monkeypatch):
+    """密码登录只提交账号名+密码：进度/结果同步到任务队列，且任务记录不包含密码。"""
+    from steam_manager.gui.server import create_gui_server
+    from tests.test_gui import http_json
+
+    config_path = _config_with_steam(tmp_path, sample_loginusers)
+    ctx = AppContext.create(config_path)
+    ctx.repos.accounts.add(label="alt", steam_id64=SID)
+    ctx.close()
+
+    def fake_login(self, account_name, password, **kwargs):
+        on_state = kwargs.get("on_state")
+        if on_state:
+            on_state("需要 Steam Guard 手机令牌")
+        provider = kwargs.get("code_provider")
+        assert provider is not None and provider(None) == "23456"
+        return _fake_login_result()
+
+    monkeypatch.setattr("steam_manager.gui.server.SteamPasswordLogin.login", fake_login)
+    monkeypatch.setattr("steam_manager.gui.server.AccountBinder", lambda ctx, login=None: AccountBinder(ctx, _FakeLogin()))
+    srv = create_gui_server(config_path, host="127.0.0.1", port=0).start_background()
+    try:
+        status, st = http_json(
+            srv, "/api/login/password", method="POST",
+            body={"account_name": "alice", "password": "pw-secret", "save_password": True},
+        )
+        assert status == 200 and st["active"] is True and st["job_id"]
+        deadline = time.time() + 5
+        cur = st
+        while time.time() < deadline:
+            _, cur = http_json(srv, "/api/login/password/status")
+            if cur["needs_code"]:
+                break
+            time.sleep(0.05)
+        assert cur["needs_code"] is True
+        http_json(srv, "/api/login/password/code", method="POST", body={"code": "23456"})
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, cur = http_json(srv, "/api/login/password/status")
+            if not cur["active"]:
+                break
+            time.sleep(0.05)
+        assert cur["error"] is None and cur["result"]["label"] == "alt"
+
+        status, job = http_json(srv, f"/api/jobs/{st['job_id']}")
+        assert status == 200 and job["kind"] == "password-login" and job["status"] == "success"
+        assert job["progress"] == 100
+        joined = "\n".join(line["text"] for line in job["lines"]) + json.dumps(job["result"], ensure_ascii=False)
+        assert "pw-secret" not in joined and "23456" not in joined
+        assert "请牢记该账号的登录名与密码" in job["result"]["message"]
+        assert any("Steam Guard" in line["text"] for line in job["lines"])
     finally:
         srv.close()

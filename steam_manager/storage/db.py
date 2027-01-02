@@ -15,7 +15,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Union
+from typing import Iterator, Optional, Union
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -163,6 +163,126 @@ def now_iso() -> str:
     return datetime.now().replace(microsecond=0).isoformat(sep=" ")
 
 
+class _LockedCursor:
+    """线程安全游标：在持锁期间一次性取完结果，之后按需从内存缓冲返回。
+
+    sqlite3 游标在连接被其他线程 commit/rollback 后会失效
+    （``Cursor needed to be reset because of commit/rollback``），
+    因此不能在释放锁后再去 fetch——必须在同一个锁区间内把结果物化。
+    """
+
+    def __init__(self, rows: list, *, lastrowid: Optional[int] = None, rowcount: int = -1) -> None:
+        self._rows = list(rows)
+        self._index = 0
+        self._lastrowid = lastrowid
+        self._rowcount = rowcount
+
+    def fetchone(self) -> object:
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchall(self) -> list:
+        out = self._rows[self._index :]
+        self._index = len(self._rows)
+        return out
+
+    def fetchmany(self, size: Optional[int] = None) -> list:
+        count = 1 if size is None else max(0, int(size))
+        chunk = self._rows[self._index : self._index + count]
+        self._index += len(chunk)
+        return chunk
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self.fetchall())
+
+    @property
+    def lastrowid(self) -> Optional[int]:
+        return self._lastrowid
+
+    @property
+    def rowcount(self) -> int:
+        return self._rowcount
+
+    def close(self) -> None:
+        self._rows = []
+        self._index = 0
+
+
+class _LockedConnection:
+    """共享 SQLite 连接的线程安全代理（RLock 可重入，事务内可再次调用）。
+
+    ``sqlite3`` 连接并不支持多线程并发使用：预检/执行线程池共享同一连接时，
+    会出现 ``InterfaceError: bad parameter or other API misuse``，或 SELECT 偶发返回空结果
+    （表现为“账号不存在”“未配置 Cookie”等误报）。DAO 统一通过 ``db.conn.execute(...)``
+    访问数据库，这里用代理 + RLock 把每次调用序列化，从根本上消除竞态。
+    """
+
+    def __init__(self, conn: sqlite3.Connection, lock: "threading.RLock") -> None:
+        self._conn = conn
+        self._lock = lock
+
+    @staticmethod
+    def _materialize(cursor: sqlite3.Cursor) -> _LockedCursor:
+        """在持锁期间把游标结果全部取出（游标不可跨 commit/rollback 存活）。"""
+        try:
+            rows = cursor.fetchall()
+        except sqlite3.Error:
+            rows = []
+        try:
+            lastrowid = cursor.lastrowid
+            rowcount = cursor.rowcount
+        except sqlite3.Error:
+            lastrowid, rowcount = None, -1
+        return _LockedCursor(rows, lastrowid=lastrowid, rowcount=rowcount)
+
+    def execute(self, sql: str, parameters: object = ()) -> _LockedCursor:
+        with self._lock:
+            return self._materialize(self._conn.execute(sql, parameters))
+
+    def executemany(self, sql: str, seq_of_parameters: object) -> _LockedCursor:
+        with self._lock:
+            return self._materialize(self._conn.executemany(sql, seq_of_parameters))
+
+    def executescript(self, sql_script: str) -> _LockedCursor:
+        with self._lock:
+            return self._materialize(self._conn.executescript(sql_script))
+
+    def commit(self) -> None:
+        with self._lock:
+            self._conn.commit()
+
+    def rollback(self) -> None:
+        with self._lock:
+            self._conn.rollback()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @property
+    def row_factory(self) -> object:
+        return self._conn.row_factory
+
+    @row_factory.setter
+    def row_factory(self, value: object) -> None:
+        with self._lock:
+            self._conn.row_factory = value
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
+
+    @property
+    def total_changes(self) -> int:
+        return self._conn.total_changes
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
 class Database:
     """SQLite 数据库门面：负责连接、建表与事务。"""
 
@@ -173,11 +293,12 @@ class Database:
             path: 数据库文件路径；``":memory:"`` 可用于测试。
         """
         self.path = str(path)
-        # 扫码授权等后台线程会通过回调写库；SQLite 连接需允许跨线程使用，
-        # 并由命令行单进程顺序调用（事务内不加并发写）保证安全。
-        self.conn = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        # 扫码授权/任务线程池会并发读写同一连接：连接本身允许跨线程访问，
+        # 并发安全由 _LockedConnection 的 RLock 串行化保证（不再是“单线程顺序调用”假设）。
         self._lock = threading.RLock()
+        self._raw_conn = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
+        self._raw_conn.row_factory = sqlite3.Row
+        self.conn = _LockedConnection(self._raw_conn, self._lock)
         self.conn.execute("PRAGMA foreign_keys = ON")
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
@@ -201,8 +322,8 @@ class Database:
         self.conn.commit()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """事务上下文：正常退出提交，异常回滚并继续抛出。"""
+    def transaction(self) -> Iterator[_LockedConnection]:
+        """事务上下文：整个事务持有数据库锁，正常退出提交，异常回滚并继续抛出。"""
         try:
             with self._lock:
                 yield self.conn

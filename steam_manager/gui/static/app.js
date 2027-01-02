@@ -21,7 +21,7 @@
     passLoginPoll: null,
     loginTab: 'qr',
     loginPreselected: [],
-    store: { gatewayOrigin: '', url: '', appid: null, pageTitle: '', compare: null, compareLoading: false, compareRefreshing: false, compareError: '', history: [], histIndex: 0 },
+    store: { gatewayOrigin: '', url: '', appid: null, pageTitle: '', compare: null, compareLoading: false, compareRefreshing: false, compareError: '', pyLoading: false, history: [], histIndex: 0 },
     filters: {
       wishlist: { q: '', sort: 'default', onlyActions: false },
       library: { q: '', account: '', mode: 'all', sort: 'name' }
@@ -670,12 +670,74 @@
       (tags.length ? '<div class="pc-tags">' + tags.join('') + '</div>' : '') + '</div>';
   }
 
+  // SteamPY discount 字段是“折后占比”（0.64 = 6.4 折），不是百分比
+  function pyDiscountText(discount) {
+    if (discount === null || discount === undefined) return '';
+    var n = Number(discount);
+    if (!(n > 0) || !isFinite(n)) return '';
+    return (Math.round(n * 100) / 10).toFixed(1).replace(/\.0$/, '') + ' 折';
+  }
+
+  function pyQuotesHtml(py, compact) {
+    if (!py || !py.quotes || !py.quotes.length) return '';
+    var rows = py.quotes.slice(0, 5).map(function (q, i) {
+      var d = pyDiscountText(q.discount);
+      var stock = (q.stock !== null && q.stock !== undefined) ? '<span class="q-stock" title="库存">×' + q.stock + '</span>' : '';
+      return '<div class="py-quote' + (i === 0 ? ' lowest' : '') + '" title="' + esc(q.seller + (q.is_lowest ? '（最低价）' : '') + (d ? ' · ' + d : '')) + '">' +
+        '<span class="rank">' + (i + 1) + '</span>' +
+        '<span class="seller">' + esc(q.seller) + '</span>' +
+        (d ? '<span class="q-discount">' + esc(d) + '</span>' : '') +
+        stock +
+        '<span class="q-price">¥' + Number(q.price_cny).toFixed(2) + '</span></div>';
+    }).join('');
+    return '<div class="py-quotes' + (compact ? ' compact' : '') + '"><div class="py-quotes-title"><span>在售 CDK 报价</span>' +
+      '<span>最低前 ' + py.quotes.length + ' 名</span></div>' + rows + '</div>';
+  }
+
+  // SteamPY 区块（商店侧栏 / 愿望单详情 / 弹窗共用）：有在售 CDK、无在售、未登录、查询中都有明确展示
+  function steampyBoxHtml(py, opts) {
+    opts = opts || {};
+    if (opts.loading) {
+      return '<div class="py-box py-box-loading"><div class="py-box-head"><span class="py-brand">SteamPY</span>' +
+        '<span class="spinner"></span><span class="py-sub">正在实时查询在售 CDK 报价…</span></div></div>';
+    }
+    if (!py) {
+      return '<div class="py-box py-box-none"><div class="py-box-head"><span class="py-brand">SteamPY</span>' +
+        '<span class="py-sub">尚未查询</span></div><div class="py-box-note">点「查 SteamPY」实时查询该游戏在售 CDK 报价。</div></div>';
+    }
+    var cls = 'py-box' + (py.is_low_key ? ' lowkey' : (py.is_cheaper ? ' cheaper' : '')) + (py.has_cdk ? '' : ' py-box-none');
+    var head = '<div class="py-box-head"><span class="py-brand">SteamPY</span>';
+    var body = '';
+    if (py.has_cdk) {
+      head += '<span class="py-big">¥' + Number(py.key_price_cny).toFixed(2) + '</span>' +
+        '<span class="py-tags">' +
+        (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined ? '<span class="py-off">低 ' + py.discount_pct + '%</span>' : '') +
+        (py.is_low_key ? '<span class="py-lowkey-tag">⚡ 低价 Key</span>' : '') + '</span>';
+      body += '<div class="py-box-note">在售 CDK 最低价 · 参照价 ' + esc(py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price) +
+        (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined ? '（低约 ' + py.discount_pct + '%）' : '（不低于参照价）') + '</div>';
+      body += pyQuotesHtml(py, true);
+    } else {
+      var why;
+      if (py.status === 'no_token') why = '未检测到本机 SteamPY 登录态：请先在浏览器登录 steampy.com，再到设置页点「重新检测本地登录态」。';
+      else if (py.status === 'auth') why = py.quotes_message || 'SteamPY 登录已失效，请先在浏览器重新登录 steampy.com';
+      else if (py.status === 'unlisted') why = py.quotes_message || 'SteamPY 暂未收录该游戏';
+      else why = 'SteamPY 当前没有卖家在售 CDK（已实时查询）。';
+      head += '<span class="py-sub">暂无在售 CDK 报价</span>';
+      body += '<div class="py-box-note">' + esc(why) + '</div>';
+    }
+    var foot = '<div class="py-box-foot">' +
+      (py.url ? '<a class="py-link" href="' + esc(py.url) + '" target="_blank" rel="noopener">SteamPY 页面 ↗</a>' : '') +
+      '<span class="py-stamp">' + (py.fetched_at ? '更新于 ' + esc(String(py.fetched_at).slice(5, 16)) : '') + '</span></div>';
+    return '<div class="' + cls + '">' + head + body + foot + '</div>';
+  }
+
   function steampyBadgeHtml(game, data) {
     var py = game.steampy;
     var enabled = !data.steampy || data.steampy.enabled !== false;
     if (!enabled || !py) return '';
     if (!py.found) {
-      return '<div class="py-line py-none" title="' + esc(py.message || '') + '">SteamPY：' + esc(py.message || '暂无该游戏价格') + '</div>';
+      var reason = String(py.quotes_message || py.message || '暂无在售 CDK 报价').replace(/^SteamPY[：:]\s*/, '');
+      return '<div class="py-line py-none" title="' + esc(py.message || reason) + '"><span class="py-brand">SteamPY</span><span class="py-sub">' + esc(reason) + '</span></div>';
     }
     var cls = 'py-line' + (py.is_cheaper ? ' cheaper' : '') + (py.is_low_key ? ' lowkey' : '');
     var parts = ['<span class="py-brand">SteamPY</span>'];
@@ -688,7 +750,7 @@
       parts.push('<span class="py-off">低于参照价 ' + py.discount_pct + '%</span>');
     }
     if (py.is_low_key) {
-      parts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ 现价 ' + py.threshold_pct + '%）</span>');
+      parts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ 参照价 ' + py.threshold_pct + '%）</span>');
     }
     var tip = 'SteamPY 在售 CDK Key 报价（不含代购/市场价）：共检查 ' + (py.options_count || 1) + ' 个购买选项';
     if (py.quotes_count) tip += '，当前在售 ' + py.quotes_count + ' 条';
@@ -697,15 +759,31 @@
     return '<div class="' + cls + '" title="' + esc(tip) + '">' + parts.join('') + '</div>';
   }
 
-  function querySteampySingle(appid, referencePrice, onDone) {
+  // 查到的 SteamPY 结果同步到内存中已加载的愿望单列表与商店侧栏（同一 AppID）
+  function syncSteampyEverywhere(appid, pyData) {
+    if (!pyData) return;
+    var wl = state.data && state.data.wishlist;
+    if (wl && wl.games) {
+      wl.games.forEach(function (g) { if (g.appid === appid) g.steampy = pyData; });
+    }
+    if (state.store && state.store.appid === appid && state.store.compare) {
+      state.store.compare.steampy = pyData;
+    }
+  }
+
+  function querySteampySingle(appid, referencePrice, onDone, onError) {
     api('/api/steampy/query', {
       method: 'POST',
       body: { appid: appid, reference_price: referencePrice === undefined || referencePrice === null ? null : referencePrice },
       timeoutMs: 60000
     }).then(function (res) {
-      toast('SteamPY 实时查询完成（AppID ' + appid + '）', 'success');
+      toast('SteamPY 实时查询完成（AppID ' + appid + (res.steampy && res.steampy.has_cdk ? ' · CDK ¥' + Number(res.steampy.key_price_cny).toFixed(2) : ' · 暂无在售 CDK') + '）', res.steampy && res.steampy.has_cdk ? 'success' : 'info');
+      syncSteampyEverywhere(appid, res.steampy);
       if (onDone) onDone(res.steampy);
-    }).catch(function (err) { toast('SteamPY 查询失败：' + err.message, 'error'); });
+    }).catch(function (err) {
+      toast('SteamPY 查询失败：' + err.message, 'error');
+      if (onError) onError(err);
+    });
   }
 
   function wlRowHtml(game, data) {
@@ -792,9 +870,13 @@
         var refPrice = (game && game.steampy && game.steampy.reference_price !== null && game.steampy.reference_price !== undefined)
           ? game.steampy.reference_price : (game ? game.min_price_cny : null);
         btn.disabled = true;
+        btn.textContent = '查询中…';
         querySteampySingle(appid, refPrice, function (pyData) {
           if (game) game.steampy = pyData;
           renderWishlistList();
+        }, function () {
+          btn.disabled = false;
+          btn.textContent = '查 SteamPY';
         });
       });
     });
@@ -894,29 +976,13 @@
     var notes = (game.notes && game.notes.length) ? '<h3 class="section-label">说明</h3><div class="muted small" style="line-height:1.9">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
     var py = game.steampy;
     var pyDetail = '';
-    if (py && py.has_cdk) {
-      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价（第三方 · 人民币）</h3><div class="py-detail' + (py.is_low_key ? ' lowkey' : (py.is_cheaper ? ' cheaper' : '')) + '">' +
-        '<div class="py-detail-grid" style="grid-template-columns:1fr">' +
-        '<div><span>在售 CDK 最低价</span><b>¥' + Number(py.key_price_cny).toFixed(2) + '</b></div>' +
-        '</div>' +
-        (py.is_cheaper
-          ? '<div class="py-detail-note">低于参照价（' + esc(py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price !== null && py.reference_price !== undefined ? py.reference_price : game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 参照价 ' + py.threshold_pct + '%）' : '') + '</div>'
-          : '<div class="py-detail-note muted">不低于参照价（' + esc(py.reference_note || '国区实际价格') + '）</div>') +
-        (py.quotes && py.quotes.length
-          ? '<div class="py-quotes"><div class="py-quotes-title">当前在售 CDK 报价（最低前 ' + py.quotes.length + ' 名）</div>' +
-            py.quotes.map(function (q, i) {
-              return '<div class="py-quote' + (i === 0 ? ' lowest' : '') + '"><span class="rank">' + (i + 1) + '</span>' +
-                '<span class="seller">' + esc(q.seller) + '</span>' +
-                '<span class="q-price">¥' + Number(q.price_cny).toFixed(2) + (q.is_lowest ? ' <span class="mk low">最低</span>' : '') + '</span>' +
-                (q.discount !== null && q.discount !== undefined ? '<span class="q-discount">' + Number(q.discount * 100).toFixed(0) + ' 折</span>' : '') +
-                (q.stock !== null && q.stock !== undefined ? '<span class="q-stock">库存 ' + q.stock + '</span>' : '') + '</div>';
-            }).join('') + '</div>'
-          : '') +
-        '<div class="py-detail-links">' + (py.url ? '<a class="btn ghost xs" href="' + esc(py.url) + '" target="_blank" rel="noopener">SteamPY CDK 页面 ↗</a> ' : '') +
-        '<span class="muted small"> 更新于 ' + esc(py.fetched_at || '-') + '</span></div>' +
-        '</div>';
-    } else if (py) {
-      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价</h3><div class="muted small">' + esc(py.quotes_message || py.message || 'SteamPY 当前暂无在售 CDK 报价') + '</div>';
+    var pyOn = !!(state.data.wishlist && state.data.wishlist.steampy && state.data.wishlist.steampy.enabled);
+    if (py) {
+      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价（第三方 · 人民币）</h3>' + steampyBoxHtml(py);
+    } else if (pyOn) {
+      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价（第三方 · 人民币）</h3>' +
+        '<div class="py-box py-box-none"><div class="py-box-head"><span class="py-brand">SteamPY</span><span class="py-sub">尚未查询</span></div>' +
+        '<div class="py-box-note">点下方「查询 SteamPY 实时价」获取该游戏在售 CDK 报价。</div></div>';
     }
     openModal(
       '<div class="modal-head"><h3 class="modal-title">' + esc(game.name) + ' <span class="muted small">AppID ' + game.appid + '</span></h3><button class="modal-close" data-close>×</button></div>' +
@@ -938,10 +1004,14 @@
       var refPrice = (game.steampy && game.steampy.reference_price !== null && game.steampy.reference_price !== undefined)
         ? game.steampy.reference_price : game.min_price_cny;
       detailPyBtn.disabled = true;
+      detailPyBtn.textContent = '查询 SteamPY 中…';
       querySteampySingle(game.appid, refPrice, function (pyData) {
         game.steampy = pyData;
         renderWishlistList();
         openWishlistDetail(game);
+      }, function () {
+        detailPyBtn.disabled = false;
+        detailPyBtn.textContent = '查询 SteamPY 实时价';
       });
     };
   }
@@ -1276,6 +1346,7 @@
     state.store.compareRefreshing = false;
     state.store.compareError = '';
     state.store.compare = null;
+    state.store.pyLoading = false;
     renderComparePanel();
     try {
       // 进入游戏页即自动检索各区价格（后端带 10 分钟短期缓存避免重复请求）
@@ -1386,32 +1457,15 @@
     }
     if (d.in_wishlist_accounts && d.in_wishlist_accounts.length) html += '<div class="cmp-wl-line">当前在愿望单：<b>' + esc(d.in_wishlist_accounts.join('、')) + '</b></div>';
     if (d.missing_accounts && d.missing_accounts.length && !d.refreshed) html += '<div class="side-muted">尚未查询报价的账号：' + esc(d.missing_accounts.map(function (a) { return a.label; }).join('、')) + '</div>';
-    if (d.steampy && d.steampy.found) {
-      var py = d.steampy;
-      var pyCls = 'py-line' + (py.is_cheaper ? ' cheaper' : '') + (py.is_low_key ? ' lowkey' : '');
-      var pyParts = ['<span class="py-brand">SteamPY</span>'];
-      if (py.has_cdk) pyParts.push('<span class="py-price">CDK ' + fmtBase(py.key_price) + '</span>');
-      else pyParts.push('<span class="py-sub">无在售 CDK</span>');
-      if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) pyParts.push('<span class="py-off">低于参照价 ' + py.discount_pct + '%</span>');
-      if (py.is_low_key) pyParts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ ' + py.threshold_pct + '%）</span>');
-      html += '<div class="' + pyCls + '" title="' + esc('参照价：' + (py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price) + '；更新于 ' + (py.fetched_at || '-')) + '">' + pyParts.join('') + '</div>';
-      if (py.quotes && py.quotes.length) {
-        html += '<div class="py-quotes compact"><div class="py-quotes-title">在售 CDK 报价 · 最低前 ' + py.quotes.length + ' 名</div>' +
-          py.quotes.slice(0, 5).map(function (q, i) {
-            return '<div class="py-quote' + (i === 0 ? ' lowest' : '') + '"><span class="rank">' + (i + 1) + '</span>' +
-              '<span class="seller">' + esc(q.seller) + '</span>' +
-              '<span class="q-price">¥' + Number(q.price_cny).toFixed(2) + '</span>' +
-              (q.stock !== null && q.stock !== undefined ? '<span class="q-stock">×' + q.stock + '</span>' : '') + '</div>';
-          }).join('') + '</div>';
-      } else if (py.quotes_message) {
-        html += '<div class="side-muted">' + esc(py.quotes_message) + '</div>';
-      }
+    var pyEnabled = !!(d.steampy_config && d.steampy_config.enabled);
+    if (pyEnabled && (d.steampy || st.pyLoading)) {
+      html += '<div class="cmp-py">' + steampyBoxHtml(d.steampy, { loading: !!st.pyLoading }) + '</div>';
     }
     html += '<div class="cmp-actions">' +
       '<button class="btn primary" id="cmpAddBtn"' + (canAdd ? '' : ' disabled') + '>' +
       (d.is_owned ? '已拥有该游戏' : '加入愿望单（自动低价区）') + '</button>' +
       '<button class="btn ghost small" id="cmpRefreshBtn">刷新各区价格</button>' +
-      (d.steampy_config && d.steampy_config.enabled ? '<button class="btn ghost small" id="cmpPyBtn">查 SteamPY</button>' : '') + '</div>';
+      (pyEnabled ? '<button class="btn ghost small" id="cmpPyBtn"' + (st.pyLoading ? ' disabled' : '') + '>' + (st.pyLoading ? 'SteamPY 查询中…' : '查 SteamPY') + '</button>' : '') + '</div>';
     box.innerHTML = html;
     var addBtn = document.getElementById('cmpAddBtn');
     if (addBtn) addBtn.onclick = function () { addStoreGame(d.appid, displayName); };
@@ -1421,9 +1475,14 @@
     if (cmpPyBtn) cmpPyBtn.onclick = function () {
       var refPrice = (st.compare.steampy && st.compare.steampy.reference_price !== null && st.compare.steampy.reference_price !== undefined)
         ? st.compare.steampy.reference_price : displayLowest;
-      cmpPyBtn.disabled = true;
+      st.pyLoading = true;
+      renderComparePanel();
       querySteampySingle(d.appid, refPrice, function (pyData) {
-        st.compare.steampy = pyData;
+        st.pyLoading = false;
+        if (st.compare && st.compare.appid === d.appid) st.compare.steampy = pyData;
+        renderComparePanel();
+      }, function () {
+        st.pyLoading = false;
         renderComparePanel();
       });
     };
@@ -1518,7 +1577,7 @@
         var label = btn.dataset.login;
         var acc = data.accounts.find(function (x) { return x.label === label; }) || {};
         var usePwd = btn.dataset.relogin === '1' && acc.has_password;
-        openUnifiedLoginModal([label], usePwd ? 'password' : 'qr');
+        openUnifiedLoginModal(null, usePwd ? 'password' : 'qr');
       });
     });
     $$('[data-toggle]').forEach(function (btn) {
@@ -1557,128 +1616,100 @@
   }
 
   function openUnifiedLoginModal(preselected, tab) {
-    state.loginPreselected = preselected || [];
-    state.loginTab = tab || 'qr';
     stopLoginPoll();
     stopPassLoginPoll();
+    state.loginTab = tab || 'qr';
     api('/api/login/status').then(function (qr) {
       api('/api/login/password/status').then(function (pwd) {
         if (qr.active) { showLoginQr(qr); return; }
         if (pwd.active || pwd.needs_code) { showPasswordLoginStatus(pwd); return; }
-        showLoginTab(state.loginTab, state.loginPreselected);
+        showLoginTab(state.loginTab);
       });
     }).catch(function (err) { toast(err.message, 'error'); });
   }
 
-  function showLoginTab(tab, preselected) {
+  function loginTabsHtml(tab) {
+    return '<div class="login-tabs">' +
+      '<button class="login-tab' + (tab === 'qr' ? ' active' : '') + '" id="unifiedTabQr">扫码登录</button>' +
+      '<button class="login-tab' + (tab === 'password' ? ' active' : '') + '" id="unifiedTabPass">账号密码登录</button>' +
+      '</div>';
+  }
+
+  // 登录成功后的提醒：请牢记该账号的登录名与密码
+  function loginReminderHtml(who) {
+    return '<div class="login-remind"><b>请牢记该账号的登录名与密码</b>' +
+      '<div>Steam 登录态过期后需要重新扫码，或用「账号密码登录」重新登录。' +
+      (who ? '请现在记下账号 <b>' + esc(who) + '</b> 的登录名与密码' : '请现在记下该账号的登录名与密码') +
+      '；下次登录时勾选「记住密码」可加密保存在本机，过期后直接复用。</div></div>';
+  }
+
+  function showLoginTab(tab) {
     stopLoginPoll();
     stopPassLoginPoll();
     state.loginTab = tab;
-    var head =
-      '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' +
-      '<div class="login-tabs">' +
-      '<button class="login-tab' + (tab === 'qr' ? ' active' : '') + '" id="unifiedTabQr">扫码登录商店</button>' +
-      '<button class="login-tab' + (tab === 'password' ? ' active' : '') + '" id="unifiedTabPass">账号密码 + 令牌</button>' +
-      '</div><button class="modal-close" data-close>×</button></div>';
-    if (tab === 'qr') {
-      var accounts = (state.data.accounts && state.data.accounts.accounts) || [];
-      var chosen = preselected || [];
-      var rows = accounts.filter(function (a) { return a.enabled || chosen.indexOf(a.label) >= 0; }).map(function (a) {
-        var checked = chosen.length ? chosen.indexOf(a.label) >= 0 : !a.has_cookie;
-        return '<label class="login-check"><input type="checkbox" value="' + esc(a.label) + '"' + (checked ? ' checked' : '') + '><span class="dot" style="background:' + accountColor(a.label) + '"></span><b>' + esc(a.label) + '</b><span class="muted small">' + (a.has_cookie ? '已有商店 Cookie（勾选可重新授权）' : '尚未配置商店 Cookie') + '</span></label>';
-      }).join('');
-      openModal(head +
-        '<div class="modal-body">' +
-        '<div class="muted small" style="line-height:1.9;margin-bottom:10px">勾选要授权的账号，点“开始扫码登录”后会出现二维码：打开手机 Steam App → Steam 令牌 → 扫一扫，用<b>对应账号</b>确认登录。一个账号扫完后程序自动切到下一个。家庭组共享游戏与愿望单增删都依赖这个商店会话。</div>' +
-        '<div class="login-check-list" id="loginChecks">' + (rows || '<div class="muted">没有可登录的账号，请切换到“账号密码 + 令牌”自动创建并绑定账号。</div>') + '</div>' +
-        '<span class="login-switch" id="switchToPass">改用账号密码 + 令牌登录（自动绑定 SteamID / 钱包 / Web API Key） →</span>' +
-        '</div>' +
-        '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="loginStartBtn">开始扫码登录</button></div>'
-      );
-      document.getElementById('unifiedTabPass').onclick = function () { showLoginTab('password', preselected); };
-      document.getElementById('switchToPass').onclick = function () { showLoginTab('password', preselected); };
-      document.getElementById('loginStartBtn').onclick = function () {
-        var labels = $$('#loginChecks input:checked').map(function (i) { return i.value; });
-        api('/api/login/start', { method: 'POST', body: labels.length ? { labels: labels } : {} })
-          .then(showLoginQr)
-          .catch(function (err) { toast(err.message, 'error'); });
-      };
-    } else {
-      showPasswordLoginForm((preselected && preselected[0]) || '', head);
-    }
+    if (tab === 'password') { showPasswordLoginForm(); return; }
+    // 扫码登录：无需预先选择账号，打开即生成二维码；扫码确认后自动识别账号并绑定
+    api('/api/login/start', { method: 'POST', body: {} })
+      .then(showLoginQr)
+      .catch(function (err) {
+        toast(err.message, 'error');
+        openModal(
+          '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' + loginTabsHtml('qr') + '<button class="modal-close" data-close>×</button></div>' +
+          '<div class="modal-body"><div class="cmp-error">无法开始扫码登录：' + esc(err.message) + '</div>' +
+          '<div class="muted small">请检查网络或代理设置后重试；也可以改用「账号密码登录」。</div></div>' +
+          '<div class="modal-foot"><button class="btn ghost" data-close>关闭</button><button class="btn primary" id="qrRetryBtn">重新生成二维码</button></div>'
+        );
+        document.getElementById('unifiedTabPass').onclick = function () { showLoginTab('password'); };
+        document.getElementById('qrRetryBtn').onclick = function () { showLoginTab('qr'); };
+      });
   }
 
-  function showPasswordLoginForm(preselected, headHtml) {
+  function showPasswordLoginForm() {
     stopPassLoginPoll();
-    var accounts = (state.data.accounts && state.data.accounts.accounts) || [];
-    var options = '<option value="">（新建账号 / 按登录名匹配）</option>' + accounts.map(function (a) {
-      return '<option value="' + esc(a.label) + '"' + (a.label === preselected ? ' selected' : '') + '>' +
-        esc(a.label) + (a.account_name ? '（' + esc(a.account_name) + '）' : '') + '</option>';
-    }).join('');
-    var head = headHtml ||
-      '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' +
-      '<div class="login-tabs"><button class="login-tab" id="unifiedTabQr">扫码登录商店</button><button class="login-tab active" id="unifiedTabPass">账号密码 + 令牌</button></div>' +
-      '<button class="modal-close" data-close>×</button></div>';
-    openModal(head +
+    openModal(
+      '<div class="modal-head"><h3 class="modal-title">Steam 账号登录</h3>' + loginTabsHtml('password') + '<button class="modal-close" data-close>×</button></div>' +
       '<div class="modal-body">' +
-      '<div class="muted small" style="line-height:1.85;margin-bottom:12px">使用 Steam 账号密码与手机令牌/邮箱验证码登录；已配置 shared_secret 时自动生成 5 位令牌。密码仅通过本机内存发给 Steam，不会写入日志。登录成功后自动获取并绑定 Steam 客户端登录名、SteamID64、钱包地区/货币与商店 Cookie。<b>已加密保存密码的账号可留空密码</b>，直接复用保存的密码与 shared_secret 重新登录（登录态过期时无需再次扫码或重输密码）。</div>' +
-      '<div class="field-row">' +
-      '<div class="field"><label>绑定账号别名（已有账号可直接复用，或新建）</label><select class="input" id="passLabel">' + options + '</select></div>' +
-      '<div class="field"><label>Steam 登录名（已有账号可留空，自动复用）</label><input class="input" id="passName" placeholder="与 Steam 客户端 AccountName 一致" autocomplete="username"></div></div>' +
-      '<div class="field-row">' +
-      '<div class="field"><label>Steam 密码（已保存密码的账号可留空）</label><input class="input" id="passPwd" type="password" placeholder="输入密码；已保存密码时留空即可" autocomplete="current-password"></div>' +
-      '<div class="field"><label>Steam Guard 5 位令牌 / 邮箱验证码（可留空）</label><input class="input" id="passCode" placeholder="已配 shared_secret 会自动生成"></div></div>' +
-      '<div class="field"><label>Steam Guard shared_secret（可选，base64；用于自动生成令牌）</label><input class="input" id="passSecret" type="password" placeholder="留空则使用已保存的密钥或等待输入验证码"></div>' +
-      '<label class="login-consent"><input type="checkbox" id="passAutoBind" checked>' +
-      '<span><b>授权自动获取并绑定账号信息</b>：登录成功后自动读取 Steam 客户端登录名、SteamID64、钱包地区/货币、Web API Key，并加密保存商店会话 Cookie。</span></label>' +
-      '<label class="login-consent"><input type="checkbox" id="passCreateKey">' +
-      '<span>额外授权：若该账号尚未注册 Web API Key，自动创建并绑定（默认不创建，仅读取已有 Key）。</span></label>' +
-      '<div class="field" id="passDomainField" style="display:none;margin-top:9px"><label>Web API Key 域名 *（请自行填写，例如 steam-manager.local）</label>' +
-      '<input class="input" id="passDomain" placeholder="steam-manager.local"></div>' +
-      '<label class="login-consent"><input type="checkbox" id="passSavePwd">' +
-      '<span>加密保存密码到本机凭据仓库（默认不保存，仅本次登录使用）。</span></label>' +
-      '<span class="login-switch" id="switchToQr">改用扫码登录商店（保存商店 Cookie） →</span>' +
+      '<div class="muted small" style="line-height:1.85;margin-bottom:12px">只需输入 <b>Steam 登录名</b> 和 <b>密码</b>：提交后按提示输入 5 位 Steam 令牌 / 邮箱验证码，或直接在手机 Steam 令牌上点「确认」即可。登录成功后会自动识别账号，并绑定 SteamID64、登录名、钱包地区/货币、Web API Key 与商店 Cookie。密码只在本机内存中使用，不会写入日志。</div>' +
+      '<div class="field"><label>Steam 登录名</label><input class="input" id="passName" placeholder="Steam 客户端登录名（AccountName）" autocomplete="username" spellcheck="false" autocapitalize="off"></div>' +
+      '<div class="field"><label>Steam 密码</label><input class="input" id="passPwd" type="password" placeholder="输入 Steam 密码" autocomplete="current-password"></div>' +
+      '<label class="login-consent"><input type="checkbox" id="passSavePwd" checked>' +
+      '<span><b>记住密码</b>：加密保存到本机凭据仓库，登录过期后可一键重新登录（不勾选则仅本次使用）。</span></label>' +
+      '<span class="login-switch" id="switchToQr">改用扫码登录（只需手机扫码，自动识别账号） →</span>' +
       '</div>' +
-      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="passStartBtn">开始登录并绑定</button></div>'
+      '<div class="modal-foot"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="passStartBtn">登录</button></div>'
     );
-    document.getElementById('unifiedTabQr').onclick = function () { showLoginTab('qr', state.loginPreselected); };
-    document.getElementById('switchToQr').onclick = function () { showLoginTab('qr', state.loginPreselected); };
-    var createKey = document.getElementById('passCreateKey');
-    var domainField = document.getElementById('passDomainField');
-    createKey.onchange = function () { domainField.style.display = createKey.checked ? 'flex' : 'none'; };
-    document.getElementById('passStartBtn').onclick = function () {
-      var selLabel = document.getElementById('passLabel').value;
-      var selAcc = accounts.find(function (a) { return a.label === selLabel; });
-      var pwd = document.getElementById('passPwd').value;
-      var body = {
-        label: selLabel,
-        account_name: document.getElementById('passName').value.trim(),
-        password: pwd,
-        guard_code: document.getElementById('passCode').value.trim(),
-        shared_secret: document.getElementById('passSecret').value.trim(),
-        auto_bind: document.getElementById('passAutoBind').checked,
-        create_api_key: createKey.checked,
-        api_key_domain: document.getElementById('passDomain').value.trim(),
-        save_password: document.getElementById('passSavePwd').checked
-      };
-      if (!pwd) {
-        if (selAcc && selAcc.has_password) body.use_saved_password = true;
-        else { toast('请输入 Steam 密码（该账号尚未保存密码）', 'warn'); return; }
-      }
-      if (body.create_api_key && !body.api_key_domain) { toast('请先填写 Web API Key 域名', 'warn'); return; }
-      api('/api/login/password', { method: 'POST', body: body }).then(showPasswordLoginStatus)
-        .catch(function (err) { toast(err.message, 'error'); });
-    };
+    document.getElementById('unifiedTabQr').onclick = function () { showLoginTab('qr'); };
+    document.getElementById('switchToQr').onclick = function () { showLoginTab('qr'); };
+    var nameEl = document.getElementById('passName');
+    var pwdEl = document.getElementById('passPwd');
+    function submit() {
+      var accountName = nameEl.value.trim();
+      var pwd = pwdEl.value;
+      if (!accountName) { toast('请输入 Steam 登录名', 'warn'); nameEl.focus(); return; }
+      if (!pwd) { toast('请输入 Steam 密码', 'warn'); pwdEl.focus(); return; }
+      var btn = document.getElementById('passStartBtn');
+      btn.disabled = true;
+      btn.textContent = '正在登录…';
+      api('/api/login/password', {
+        method: 'POST',
+        body: {
+          account_name: accountName,
+          password: pwd,
+          auto_bind: true,
+          save_password: document.getElementById('passSavePwd').checked
+        }
+      }).then(showPasswordLoginStatus).catch(function (err) {
+        toast(err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = '登录';
+      });
+    }
+    document.getElementById('passStartBtn').onclick = submit;
+    pwdEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    nameEl.focus();
   }
 
   function renderLoginStatus(st) {
-    var list = document.getElementById('loginList');
-    if (!list) return;
-    var STATUS = { pending: '排队中', active: '等待扫码', done: '已完成', failed: '失败' };
-    list.innerHTML = (st.items || []).map(function (it) {
-      var cls = it.status === 'done' ? 'success' : (it.status === 'failed' ? 'failed' : 'running');
-      return '<div class="login-item"><span class="job-status ' + cls + '">' + (STATUS[it.status] || it.status) + '</span><span class="name">' + esc(it.label) + '</span><span class="msg">' + esc(it.message || '') + '</span></div>';
-    }).join('') || '<div class="muted">没有待授权账号</div>';
     var badge = document.getElementById('loginBadge');
     if (badge) {
       badge.className = 'job-status ' + (st.active ? 'running' : (st.error ? 'failed' : 'success'));
@@ -1693,15 +1724,52 @@
         }
       } else if (!st.active) {
         frame.dataset.gen = '';
-        frame.innerHTML = '<div class="qr-placeholder">请回到登录提示页重新开始</div>';
+        frame.innerHTML = '<div class="qr-placeholder">本次二维码已失效</div>';
       }
     }
     var tip = document.getElementById('loginTip');
     if (tip) {
-      tip.innerHTML = (st.active && st.active_label)
-        ? '当前账号：<b>' + esc(st.active_label) + '</b><br>打开手机 Steam 令牌 → 扫一扫 → 扫描二维码并确认登录。'
-        : (st.error ? '登录失败，正在自动返回可用的登录提示页…' : '本次扫码登录已结束。');
+      if (st.active) {
+        tip.innerHTML = '打开手机 <b>Steam 令牌 → 扫一扫</b>，扫描二维码并在手机上确认登录。<br>无需选择账号：确认后会自动识别账号名称并保存登录态。';
+      } else if (st.error) {
+        tip.innerHTML = '登录未完成：' + esc(st.error);
+      } else {
+        tip.innerHTML = '本次扫码登录已完成，可关闭窗口。';
+      }
     }
+    var itemBox = document.getElementById('loginList');
+    if (itemBox) {
+      itemBox.innerHTML = (st.items || []).map(function (it) {
+        var cls = it.status === 'done' ? 'success' : (it.status === 'failed' ? 'failed' : 'running');
+        var stateText = it.status === 'done' ? '已识别并保存' : (it.status === 'failed' ? '失败' : '等待扫码');
+        return '<div class="login-item"><span class="job-status ' + cls + '">' + stateText + '</span>' +
+          '<span class="name">' + esc(it.label || '') + '</span><span class="msg">' + esc(it.message || '') + '</span></div>';
+      }).join('');
+    }
+    var result = document.getElementById('loginResult');
+    if (result) {
+      if (st.result) {
+        var r = st.result;
+        result.innerHTML = '<div class="login-done">' +
+          '<div class="login-done-title">✓ 扫码登录成功，已自动识别账号</div>' +
+          '<div class="login-done-grid">' +
+          '<div><span>账号别名</span><b>' + esc(r.label || '-') + '</b></div>' +
+          '<div><span>Steam 登录名</span><b>' + esc(r.account_name || '-') + '</b></div>' +
+          '<div><span>SteamID64</span><b>' + esc(r.steam_id64 || '-') + '</b></div>' +
+          '<div><span>钱包地区 / 货币</span><b>' + esc(((r.wallet_country || '').toUpperCase() || '-') + ' / ' + (r.wallet_currency || '-')) + '</b></div>' +
+          '</div>' +
+          '<div class="muted small">已保存商店 Cookie' + (r.has_web_api_key ? ' · 已绑定 Web API Key' : '') + '，并写入任务队列。</div>' +
+          loginReminderHtml(r.account_name || r.label) + '</div>';
+      } else if (st.error) {
+        result.innerHTML = '<div class="cmp-error">' + esc(st.error) + '</div>';
+      } else {
+        result.innerHTML = '';
+      }
+    }
+    var retry = document.getElementById('loginRetryBtn');
+    if (retry) retry.style.display = st.active ? 'none' : '';
+    var stopBtn = document.getElementById('loginStopBtn');
+    if (stopBtn) stopBtn.style.display = st.active ? '' : 'none';
   }
 
   function startLoginPoll() {
@@ -1709,39 +1777,38 @@
     state.loginPoll = setInterval(function () {
       api('/api/login/status').then(function (st) {
         state.loginStatus = st;
-        if (document.getElementById('loginList')) renderLoginStatus(st);
+        if (document.getElementById('loginBadge')) renderLoginStatus(st);
         if (!st.active && st.done) {
           stopLoginPoll();
           if (st.error) {
-            toast('扫码登录失败：' + st.error + '；已自动清理错误缓存', 'error');
-            resetLoginState().then(function () { showLoginTab('qr', state.loginPreselected); });
-          } else {
-            if (st.saved && st.saved.length) toast('已保存商店 Cookie：' + st.saved.join('、'), 'success');
-            resetLoginState().then(function () { showLoginTab('qr', state.loginPreselected); });
+            toast('扫码登录失败：' + st.error, 'error');
+          } else if (st.saved && st.saved.length) {
+            toast('扫码登录成功，已识别并绑定账号：' + st.saved.join('、'), 'success');
           }
           if (state.page === 'accounts') loadPage('accounts', { silent: true });
         }
       }).catch(function () { /* 忽略瞬时错误 */ });
-    }, 1500);
+    }, 1200);
   }
 
   function showLoginQr(st) {
     state.loginStatus = st;
     openModal(
-      '<div class="modal-head"><h3 class="modal-title">扫码登录商店</h3><span class="job-status running" id="loginBadge">等待扫码</span>' +
+      '<div class="modal-head"><h3 class="modal-title">扫码登录 Steam</h3><span class="job-status running" id="loginBadge">等待扫码</span>' +
       '<button class="modal-close" data-close>×</button></div>' +
       '<div class="modal-body"><div class="login-layout">' +
       '<div><div class="qr-frame" id="qrFrame"><div class="qr-placeholder">正在生成二维码…</div></div><div class="login-tip" id="loginTip"></div></div>' +
-      '<div><div class="field" style="margin-bottom:10px"><label>待授权账号</label><div class="login-list" id="loginList"></div></div>' +
-      '<span class="login-switch" id="qrToPass">改用账号密码 + 令牌登录 →</span>' +
-      '<div class="muted small" style="margin-top:10px;line-height:1.8">二维码约 3 分钟有效，过期会自动刷新。登录失败会自动清理缓存并返回空提示页。</div></div></div></div>' +
-      '<div class="modal-foot"><button class="btn ghost" id="loginStopBtn">停止登录</button><button class="btn primary" data-close>完成 / 关闭</button></div>',
+      '<div><div class="field" style="margin-bottom:10px"><label>登录进度（同步显示在任务队列）</label><div class="login-list" id="loginList"></div></div>' +
+      '<div id="loginResult"></div>' +
+      '<div class="muted small" style="margin-top:10px;line-height:1.8">二维码约 3 分钟有效，过期会自动刷新；扫码确认后自动识别账号名称、绑定钱包地区并保存商店 Cookie，无需再手动选择或填写账号信息。</div></div>' +
+      '</div></div>' +
+      '<div class="modal-foot"><button class="btn ghost" id="loginRetryBtn" style="display:none">重新生成二维码</button>' +
+      '<button class="btn ghost" id="loginStopBtn">停止登录</button><button class="btn primary" data-close>完成 / 关闭</button></div>',
       { wide: true }
     );
     renderLoginStatus(st);
-    document.getElementById('qrToPass').onclick = function () {
-      stopLoginPoll();
-      api('/api/login/stop', { method: 'POST', body: {} }).then(function () { showLoginTab('password', state.loginPreselected); });
+    document.getElementById('loginRetryBtn').onclick = function () {
+      resetLoginState().then(function () { showLoginTab('qr'); });
     };
     document.getElementById('loginStopBtn').onclick = function () {
       api('/api/login/stop', { method: 'POST', body: {} }).then(function (r) {
@@ -1750,41 +1817,53 @@
         toast('已停止扫码登录', 'info');
       }).catch(function (err) { toast(err.message, 'error'); });
     };
-    startLoginPoll();
+    if (st.active) startLoginPoll();
   }
 
   function renderPasswordLoginStatus(st) {
     var badge = document.getElementById('passBadge');
     if (badge) {
       badge.className = 'job-status ' + (st.active ? 'running' : (st.result ? 'success' : 'failed'));
-      badge.textContent = st.active ? '登录中' : (st.result ? '已完成' : '未成功');
+      badge.textContent = st.active ? (st.needs_code ? '等待令牌' : '登录中') : (st.result ? '已完成' : '未成功');
     }
     var msg = document.getElementById('passState');
     if (msg) msg.textContent = st.state || (st.active ? '正在处理…' : '');
     var codeRow = document.getElementById('passCodeRow');
     if (codeRow) codeRow.style.display = st.active && st.needs_code ? 'flex' : 'none';
+    var hint = document.getElementById('passConfirmHint');
+    if (hint) {
+      hint.style.display = st.active && !st.needs_code ? '' : 'none';
+      hint.textContent = '如果手机 Steam 令牌弹出登录确认，请点「确认」；也可以在下方直接输入 5 位令牌 / 邮箱验证码。';
+    }
     var result = document.getElementById('passResult');
     if (result) {
       if (st.result) {
         var r = st.result;
         var lines = [
-          ['账号别名', r.label], ['SteamID64', r.steam_id64], ['客户端登录名', r.account_name || '-'],
+          ['账号别名', r.label], ['Steam 登录名', r.account_name || '-'], ['SteamID64', r.steam_id64],
           ['钱包地区 / 货币', ((r.wallet_country || '').toUpperCase() || '-') + ' / ' + (r.wallet_currency || '-')],
           ['商店 Cookie', r.has_cookie ? '已保存' : '未保存'],
           ['Web API Key', r.has_web_api_key ? ('已绑定' + (r.api_key_created ? '（本次自动创建）' : '')) : '未获取']
         ];
-        result.innerHTML = '<div><b>自动绑定结果</b></div>' + lines.map(function (pair) {
-          return '<div><span class="k">' + esc(pair[0]) + '</span><span class="v">' + esc(pair[1]) + '</span></div>';
-        }).join('') + (r.warnings || []).map(function (w) {
-          return '<div class="muted small" style="margin-top:4px">· ' + esc(w) + '</div>';
-        }).join('');
+        result.innerHTML = '<div class="login-done"><div class="login-done-title">✓ 登录并绑定成功</div>' +
+          '<div class="login-done-grid">' + lines.map(function (pair) {
+            return '<div><span>' + esc(pair[0]) + '</span><b>' + esc(pair[1]) + '</b></div>';
+          }).join('') + '</div>' +
+          (r.warnings || []).map(function (w) {
+            return '<div class="muted small" style="margin-top:4px">· ' + esc(w) + '</div>';
+          }).join('') +
+          loginReminderHtml(r.account_name || r.label) + '</div>';
       } else if (st.error) {
-        result.innerHTML = '<div style="color:#ff9b9b">登录失败：' + esc(st.error) + '</div>' +
-          '<div class="muted small">正在自动清理错误缓存并返回可用登录页，可重新输入或改用扫码登录。</div>';
-      } else result.innerHTML = '';
+        result.innerHTML = '<div class="cmp-error">登录失败：' + esc(st.error) + '</div>' +
+          '<div class="muted small">请检查账号密码/令牌后重试，或改用「扫码登录」。</div>';
+      } else {
+        result.innerHTML = '';
+      }
     }
     var stopBtn = document.getElementById('passStopBtn');
     if (stopBtn) stopBtn.style.display = st.active ? '' : 'none';
+    var footClose = document.getElementById('passFootClose');
+    if (footClose) footClose.style.display = st.active ? 'none' : '';
   }
 
   function showPasswordLoginStatus(st) {
@@ -1793,29 +1872,36 @@
       '<div class="modal-head"><h3 class="modal-title">Steam 账号密码登录</h3><span class="job-status running" id="passBadge">登录中</span>' +
       '<button class="modal-close" data-close>×</button></div>' +
       '<div class="modal-body">' +
-      '<div id="passState" style="line-height:1.9;color:#c7d5e0">' + esc(st.state || '') + '</div>' +
+      '<div id="passState" class="login-state-line">' + esc(st.state || '正在处理…') + '</div>' +
+      '<div class="login-confirm-hint" id="passConfirmHint" style="display:none"></div>' +
       '<div class="login-code-row" id="passCodeRow" style="display:none">' +
-      '<input class="input" id="passGuardCode" placeholder="输入 5 位 Steam Guard 令牌或邮箱验证码">' +
-      '<button class="btn primary" id="passSubmitCode">提交验证码</button></div>' +
+      '<input class="input" id="passGuardCode" placeholder="输入 5 位 Steam 令牌 / 邮箱验证码（未收到可直接在手机令牌上点确认）" maxlength="16">' +
+      '<button class="btn primary" id="passSubmitCode">提交令牌</button></div>' +
       '<div class="login-result" id="passResult"></div>' +
-      '<span class="login-switch" id="passToQr">改用扫码登录商店 →</span></div>' +
-      '<div class="modal-foot"><button class="btn ghost" id="passStopBtn">停止登录</button><button class="btn primary" data-close>关闭</button></div>'
+      '<span class="login-switch" id="passToQr">改用扫码登录 →</span></div>' +
+      '<div class="modal-foot"><button class="btn ghost" id="passStopBtn">停止登录</button>' +
+      '<button class="btn ghost" id="passToQr2">扫码登录</button>' +
+      '<button class="btn primary" id="passFootClose" data-close style="display:none">完成 / 关闭</button></div>'
     );
     renderPasswordLoginStatus(st);
     document.getElementById('passToQr').onclick = function () {
       stopPassLoginPoll();
       api('/api/login/password/stop', { method: 'POST', body: {} })
-        .then(function () { showLoginTab('qr', state.loginPreselected); });
+        .then(function () { showLoginTab('qr'); });
     };
+    document.getElementById('passToQr2').onclick = document.getElementById('passToQr').onclick;
+    var codeInput = document.getElementById('passGuardCode');
     document.getElementById('passSubmitCode').onclick = function () {
-      var code = document.getElementById('passGuardCode').value.trim();
-      if (!code) { toast('请输入验证码', 'warn'); return; }
+      var code = codeInput.value.trim();
+      if (!code) { toast('请输入 Steam 令牌 / 邮箱验证码', 'warn'); return; }
       api('/api/login/password/code', { method: 'POST', body: { code: code } }).then(function (r) {
-        document.getElementById('passGuardCode').value = '';
+        codeInput.value = '';
         renderPasswordLoginStatus(r);
       }).catch(function (err) { toast(err.message, 'error'); });
     };
+    codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('passSubmitCode').click(); } });
     document.getElementById('passStopBtn').onclick = function () {
+      stopPassLoginPoll();
       api('/api/login/password/stop', { method: 'POST', body: {} }).then(function (r) {
         renderPasswordLoginStatus(r);
         toast('已停止登录', 'info');
@@ -1828,25 +1914,16 @@
           if (!cur.active) {
             stopPassLoginPoll();
             if (cur.result) {
-              toast('登录并绑定成功：' + cur.result.label, 'success');
-              resetLoginState().then(function () { showLoginTab('password', state.loginPreselected); });
+              toast('登录并绑定成功：' + cur.result.label + '（请牢记该账号的密码）', 'success');
+              resetLoginState();
             } else if (cur.error) {
-              toast('登录失败：' + cur.error + '；已自动清理错误缓存', 'error');
-              resetLoginState().then(function () { showLoginTab('password', state.loginPreselected); });
-            } else {
-              showLoginTab('password', state.loginPreselected);
+              toast('登录失败：' + cur.error, 'error');
+              resetLoginState();
             }
             if (state.page === 'accounts') loadPage('accounts', { silent: true });
           }
         }).catch(function () { /* 忽略瞬时错误 */ });
       }, 1000);
-    } else if (st.result) {
-      toast('登录并绑定成功：' + st.result.label, 'success');
-      resetLoginState().then(function () { showLoginTab('password', state.loginPreselected); });
-      if (state.page === 'accounts') loadPage('accounts', { silent: true });
-    } else if (st.error) {
-      toast('登录失败：' + st.error + '；已自动清理错误缓存', 'error');
-      resetLoginState().then(function () { showLoginTab('password', state.loginPreselected); });
     }
   }
 

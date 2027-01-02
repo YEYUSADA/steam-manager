@@ -213,3 +213,52 @@ def test_netscape_cookie_file_and_plain_file(tmp_path):
     empty.write_text("", encoding="utf-8")
     with pytest.raises(CookieFormatError):
         load_cookies_file(empty)
+
+
+def test_database_shared_connection_is_thread_safe(tmp_path):
+    """多线程共享同一 SQLite 连接并发读写：不得抛 InterfaceError 或偶发查不到已存在行。"""
+    import threading
+
+    from steam_manager.storage.dao import Repositories
+    from steam_manager.storage.db import Database, now_iso
+
+    db = Database(tmp_path / "concurrent.db")
+    repos = Repositories(db)
+    for i in range(3):
+        repos.accounts.add(label=f"a{i}", steam_id64=f"7656119800000010{i}", account_name=f"a{i}")
+    errors = []
+    missing = []
+
+    def reader():
+        try:
+            for _ in range(300):
+                for i in (1, 2, 3):
+                    if repos.accounts.get_by_id(i) is None:
+                        missing.append(i)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    def writer():
+        try:
+            for k in range(120):
+                try:
+                    with db.transaction() as conn:
+                        conn.execute(
+                            "INSERT INTO audit_log(account_id, account_label, appid, action, result, detail, created_at) "
+                            "VALUES(1, 'a0', 620, 'remove', 'ok', ?, ?)",
+                            (str(k), now_iso()),
+                        )
+                        if k % 2:
+                            raise RuntimeError("模拟失败回滚")
+                except RuntimeError:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=reader) for _ in range(4)] + [threading.Thread(target=writer)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(30)
+    db.close()
+    assert not errors and not missing

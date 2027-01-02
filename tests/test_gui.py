@@ -194,7 +194,7 @@ def test_static_pages_and_health(server):
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.7.4"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.7.5"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 
@@ -822,15 +822,136 @@ def test_parallel_job_is_queued_and_cancellable_via_http(server, monkeypatch):
 def test_login_status_and_validation(server):
     status, st = http_json(server, "/api/login/status")
     assert status == 200 and st["active"] is False and st["done"] is True and st["items"] == []
+    assert st["result"] is None
     status, _ = http_json(server, "/api/login/qr.svg")
     assert status == 404
-    status, err = http_json(server, "/api/login/start", method="POST", body={"labels": ["ghost"]})
-    assert status == 400 and "未找到账号别名" in err["error"]
-    # 测试环境所有账号都已有商店 Cookie → 默认列表为空，应明确提示
-    status, err = http_json(server, "/api/login/start", method="POST", body={})
-    assert status == 400 and "都已配置商店 Cookie" in err["error"]
     status, st = http_json(server, "/api/login/stop", method="POST", body={})
     assert status == 200 and st["active"] is False
+
+
+def test_qr_login_only_scans_and_auto_identifies_account(server, monkeypatch):
+    """扫码登录无需选择账号：扫码后自动识别账号名、绑定并保存 Cookie，并同步显示在任务队列。"""
+
+    import steam_manager.gui.server as gui_server_mod
+    from steam_manager.auth.account_binder import BoundProfile
+    from steam_manager.auth.web_login import AuthTokens, QrChallenge
+    from steam_manager.gui.server import _quiet_context
+
+    tokens = AuthTokens(access_token="jwt-a.b.c", refresh_token="jwt-r.b.c", account_name="alt1_login")
+
+    class FakeWebLogin:
+        def __init__(self, client):
+            self.http = client
+            self.last_steam_id = SID_ALT1
+
+        def begin_qr(self):
+            return QrChallenge(client_id="cid-1", request_id="rid-1", challenge_url="https://s.team/q/1", interval=1)
+
+        def poll(self, challenge):
+            return tokens
+
+        def finalize_web_session(self, tokens_arg, include_community=False):
+            assert include_community is True
+            return {"sessionid": "sid-qr", "steamLoginSecure": f"{SID_ALT1}||qr"}
+
+        def collect_domain_cookies(self, host):
+            return {"sessionid": "csid-qr"} if host == "steamcommunity.com" else {}
+
+    class FakeBinder:
+        def __init__(self, ctx, login=None):
+            self.ctx = ctx
+            self.login = login
+
+        def bind(self, account_id, **kw):
+            assert kw["steam_id64"] == SID_ALT1 and kw["cookies"]["sessionid"] == "sid-qr"
+            assert kw["community_cookies"] == {"sessionid": "csid-qr"}
+            self.ctx.secrets.update(account_id, cookies=kw["cookies"])
+            account = self.ctx.repos.accounts.get_by_id(account_id)
+            return BoundProfile(
+                account_id=account.id, label=account.label, steam_id64=SID_ALT1,
+                account_name="alt1_login", wallet_country="us", wallet_currency="USD",
+                has_web_api_key=True, has_cookie=True,
+            )
+
+    monkeypatch.setattr(gui_server_mod, "SteamWebLogin", FakeWebLogin)
+    monkeypatch.setattr(gui_server_mod, "AccountBinder", FakeBinder)
+
+    status, st = http_json(server, "/api/login/start", method="POST", body={})
+    assert status == 200 and st["active"] is True and st["job_id"], st
+    deadline = time.time() + 8
+    cur = st
+    while time.time() < deadline:
+        _, cur = http_json(server, "/api/login/status")
+        if not cur["active"]:
+            break
+        time.sleep(0.05)
+    assert cur["active"] is False and cur["error"] is None, cur
+    # 自动识别到已有账号 alt1（按 SteamID64 匹配，无需手动选择或填写别名）
+    assert cur["saved"] == ["alt1"] and cur["result"]["label"] == "alt1"
+    assert cur["result"]["account_name"] == "alt1_login" and cur["result"]["has_cookie"] is True
+    assert cur["items"][0]["label"] == "alt1" and cur["items"][0]["steam_id64"] == SID_ALT1
+
+    with _quiet_context(server.config_path) as ctx:
+        acc = ctx.repos.accounts.get_by_label("alt1")
+        assert ctx.secrets.get(acc.id).cookies["sessionid"] == "sid-qr"
+
+    # 任务队列中显示扫码登录任务（含进度与“请牢记密码”提示）
+    status, jobs = http_json(server, "/api/jobs")
+    assert status == 200
+    login_jobs = [j for j in jobs["jobs"] if j["kind"] == "qr-login"]
+    assert login_jobs and login_jobs[0]["id"] == st["job_id"]
+    job = login_jobs[0]
+    assert job["status"] == "success" and job["progress"] == 100
+    assert "请牢记该账号的登录名与密码" in job["result"]["message"]
+    assert any("二维码" in line["text"] for line in job["lines"])
+
+
+def test_qr_login_job_can_be_cancelled_from_queue(server, monkeypatch):
+    """任务队列中终止扫码登录任务会停止登录流程，并标记为已终止。"""
+    import threading
+
+    import steam_manager.gui.server as gui_server_mod
+    from steam_manager.auth.web_login import QrChallenge
+
+    gate = threading.Event()
+
+    class SlowLogin:
+        def __init__(self, client):
+            self.last_steam_id = SID_ALT1
+
+        def begin_qr(self):
+            return QrChallenge(client_id="cid-2", request_id="rid-2", challenge_url="https://s.team/q/2", interval=1)
+
+        def poll(self, challenge):
+            gate.wait(2.0)
+            return None
+
+        def finalize_web_session(self, tokens, include_community=False):  # pragma: no cover - 不应到达
+            raise AssertionError("取消后不应继续绑定")
+
+    monkeypatch.setattr(gui_server_mod, "SteamWebLogin", SlowLogin)
+    status, st = http_json(server, "/api/login/start", method="POST", body={})
+    assert status == 200 and st["job_id"]
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        _, cur = http_json(server, "/api/login/status")
+        if cur["active"] and cur["generation"] >= 1:
+            break
+        time.sleep(0.05)
+    assert cur["active"] is True
+    status, cancelled = http_json(server, f"/api/jobs/{st['job_id']}/cancel", method="POST", body={})
+    assert status == 200
+    gate.set()
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        _, cur = http_json(server, "/api/login/status")
+        if not cur["active"]:
+            break
+        time.sleep(0.05)
+    assert cur["active"] is False and cur["saved"] == []
+    status, job = http_json(server, f"/api/jobs/{st['job_id']}")
+    assert status == 200 and job["status"] == "cancelled"
+    assert cur["error"] is None or "取消" in job["lines"][-1]["text"] or job["status"] == "cancelled"
 
 
 # ---------------------------------------------------------------------- 图片动态解析

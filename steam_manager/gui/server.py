@@ -58,6 +58,7 @@ from steam_manager.gui.images import ImageCache, ImageNotFound
 from steam_manager.gui.jobs import (
     JobBusyError,
     JobManager,
+    finish_external_job,
     job_launch,
     job_library_scan,
     job_rates_refresh,
@@ -77,10 +78,16 @@ _IMAGE_RE = re.compile(r"^/api/image/(\d+)/([a-z_]+)$")
 
 
 class LoginController:
-    """界面内的扫码登录状态机（与 CLI 的 ``account login`` 共用 QrLoginOrchestrator）。"""
+    """界面内的扫码登录状态机：一张二维码、扫码后自动识别账号并完成绑定。
 
-    def __init__(self, config_path: Optional[Path]) -> None:
+    流程：生成二维码 → 手机 Steam 令牌扫码确认 → 换取商店/社区 Cookie →
+    按 SteamID64 自动识别（或新建）账号 → 自动绑定登录名、钱包地区/货币与 Web API Key →
+    提示用户牢记该账号的登录名与密码。整个流程会同步显示在任务队列（kind=qr-login）。
+    """
+
+    def __init__(self, config_path: Optional[Path], jobs: Optional[JobManager] = None) -> None:
         self._config_path = config_path
+        self._jobs = jobs
         self._lock = threading.RLock()
         self._orchestrator: Optional[QrLoginOrchestrator] = None
         self._ctx: Optional[AppContext] = None
@@ -88,6 +95,11 @@ class LoginController:
         self._saved: List[str] = []
         self._closed = True
         self._error: Optional[str] = None
+        self._stop_requested = False
+        self._profile: Optional[Dict[str, Any]] = None
+        self._job: Optional[Any] = None
+        self._job_finished = True
+        self._last_generation = 0
 
     def _quiet_ctx(self) -> AppContext:
         quiet = Console(file=io.StringIO(), width=160, force_terminal=False, no_color=True, highlight=False)
@@ -108,6 +120,40 @@ class LoginController:
             self._ctx = None
         self._closed = True
 
+    def _sync_job_locked(self, snap: Dict[str, Any]) -> None:
+        """把扫码登录进度同步到任务队列条目（在锁内调用）。"""
+        job = self._job
+        if job is None or self._job_finished:
+            return
+        if snap["done"]:
+            self._job_finished = True
+            if self._saved and self._profile is not None and self._error is None:
+                message = (
+                    f"扫码登录成功：账号 [{self._profile.get('label')}]"
+                    f"（{self._profile.get('account_name') or self._profile.get('label')}）已绑定并保存商店 Cookie；"
+                    "请牢记该账号的登录名与密码"
+                )
+                finish_external_job(
+                    job,
+                    status="success",
+                    result={"message": message, "accounts": [self._profile]},
+                    message=message,
+                )
+            elif self._stop_requested and self._error is None:
+                finish_external_job(job, status="cancelled")
+            else:
+                finish_external_job(job, status="failed", error=self._error or "扫码登录失败：未能在有效期内完成扫码确认")
+            return
+        generation = int(snap.get("generation") or 0)
+        if generation > self._last_generation:
+            self._last_generation = generation
+            if generation == 1:
+                job.set_progress(30, "等待扫码确认")
+                job.log("登录二维码已生成：请打开手机 Steam 令牌 → 扫一扫 → 确认登录")
+            else:
+                job.set_progress(30, "等待扫码确认（二维码已刷新）")
+                job.log(f"二维码已刷新（第 {generation} 张）：请重新扫码确认")
+
     def _status_locked(self) -> Dict[str, Any]:
         if self._orchestrator is None:
             return {
@@ -118,6 +164,8 @@ class LoginController:
                 "generation": 0,
                 "saved": [],
                 "error": None,
+                "result": self._profile,
+                "job_id": self._job.id if self._job is not None else None,
             }
         snap = self._orchestrator.snapshot()
         failed = [it for it in snap["items"] if it.get("status") == "failed"]
@@ -134,18 +182,22 @@ class LoginController:
             "generation": snap["generation"],
             "saved": list(self._saved),
             "error": error,
+            "result": self._profile,
+            "job_id": self._job.id if self._job is not None else None,
         }
 
     def status(self) -> Dict[str, Any]:
         """当前登录会话状态；完成时释放网络资源但保留最后结果供页面展示。"""
         with self._lock:
+            if self._orchestrator is not None:
+                self._sync_job_locked(self._orchestrator.snapshot())
             status = self._status_locked()
             if status["done"] and not self._closed:
                 self._close_resources_locked()
             return status
 
-    def start(self, labels: Optional[List[str]] = None) -> Dict[str, Any]:
-        """开始扫码登录（labels 为空 = 所有尚未配置商店 Cookie 的启用账号）。"""
+    def start(self) -> Dict[str, Any]:
+        """开始一次扫码登录：生成二维码，扫码后自动识别账号、绑定资料并保存 Cookie。"""
         with self._lock:
             if self._orchestrator is not None and not self._orchestrator.snapshot()["done"]:
                 raise RuntimeError("已有扫码登录正在进行中，请先完成或停止当前授权")
@@ -153,44 +205,72 @@ class LoginController:
             ctx = self._quiet_ctx()
             client: Optional[httpx.Client] = None
             try:
-                accounts = []
-                if labels:
-                    for raw in labels:
-                        account = ctx.repos.accounts.get_by_label(str(raw).strip())
-                        if account is None:
-                            raise ValueError(f"未找到账号别名：[{raw}]")
-                        accounts.append(account)
-                else:
-                    for account in ctx.repos.accounts.list_all():
-                        if not account.enabled:
-                            continue
-                        try:
-                            secrets = ctx.secrets.get(account.id)
-                        except VaultError:
-                            continue
-                        if not secrets.has_store_session():
-                            accounts.append(account)
-                    if not accounts:
-                        raise ValueError("所有启用的账号都已配置商店 Cookie；如需重新授权请勾选要登录的账号")
                 proxy = ctx.config.get("http.proxy") or None
                 http_timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
                 client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
                 login = SteamWebLogin(client)
-                targets = [LoginTarget(a.id, a.label, a.steam_id64) for a in accounts]
+                target = LoginTarget(0, "等待扫码（自动识别账号）", "")
                 saved: List[str] = []
+                captured: Dict[str, Any] = {}
 
-                def on_success(target: LoginTarget, cookies: Dict[str, str]) -> None:
-                    ctx.secrets.update(target.account_id, cookies=cookies)
-                    saved.append(target.label)
+                def on_tokens(_target: LoginTarget, tokens: Any) -> None:
+                    captured["tokens"] = tokens
 
-                orchestrator = QrLoginOrchestrator(targets, login, on_success, qr_timeout=180.0)
+                def on_success(_target: LoginTarget, cookies: Dict[str, str]) -> None:
+                    profile = self._bind_scanned_account(ctx, client, login, cookies, captured.get("tokens"))
+                    saved.append(profile.label)
+                    self._profile = profile.public_dict()
+                    orchestrator = self._orchestrator
+                    if orchestrator is not None:
+                        orchestrator.update_item(
+                            0,
+                            label=profile.label,
+                            steam_id64=profile.steam_id64,
+                            account_name=profile.account_name,
+                            message="已识别账号并保存商店 Cookie",
+                        )
+                    if self._job is not None:
+                        self._job.set_progress(80, "已识别账号，正在自动绑定资料…")
+                        self._job.log(
+                            f"扫码确认成功：识别到账号 [{profile.label}]（{profile.account_name}），"
+                            f"钱包地区 {((profile.wallet_country or '').upper() or '-')} / {profile.wallet_currency or '-'}"
+                        )
+
+                orchestrator = QrLoginOrchestrator(
+                    [target],
+                    login,
+                    on_success,
+                    qr_timeout=180.0,
+                    on_tokens=on_tokens,
+                    include_community=True,
+                )
                 self._ctx = ctx
                 self._client = client
                 self._orchestrator = orchestrator
                 self._saved = saved
                 self._closed = False
                 self._error = None
+                self._stop_requested = False
+                self._profile = None
+                self._last_generation = 0
+                self._job_finished = True
+                self._job = (
+                    self._jobs.track_external("qr-login", "Steam 扫码登录（自动识别账号）", cancel_hook=self.stop)
+                    if self._jobs is not None
+                    else None
+                )
+                if self._job is not None:
+                    self._job_finished = False
+                    self._job.set_progress(10, "正在生成登录二维码…")
+                    self._job.log("扫码登录开始：只需用手机 Steam 令牌扫描二维码并确认，账号会自动识别")
                 orchestrator.start()
+                # 后台守候：即使登录弹窗已关闭，扫码完成后也会把结果同步进任务队列
+                threading.Thread(
+                    target=self._watch_orchestrator,
+                    args=(orchestrator,),
+                    name="steam-qr-login-watch",
+                    daemon=True,
+                ).start()
                 return self._status_locked()
             except Exception:
                 if client is not None:
@@ -203,6 +283,62 @@ class LoginController:
                 except Exception:  # noqa: BLE001
                     pass
                 raise
+
+    def _watch_orchestrator(self, orchestrator: QrLoginOrchestrator) -> None:
+        """等待扫码状态机结束并同步任务队列条目（不依赖前端轮询）。"""
+        try:
+            orchestrator.wait()
+        except Exception:  # noqa: BLE001 - 守候线程不向外抛错
+            return
+        with self._lock:
+            if self._orchestrator is orchestrator:
+                self._sync_job_locked(orchestrator.snapshot())
+
+    @staticmethod
+    def _bind_scanned_account(
+        ctx: AppContext,
+        client: httpx.Client,
+        login: SteamWebLogin,
+        cookies: Dict[str, str],
+        tokens: Any,
+    ) -> Any:
+        """扫码成功后按 SteamID64 自动识别（或新建）账号并完成资料绑定。
+
+        Args:
+            ctx: 应用上下文
+            client: 已落地 Cookie 的 HTTP 客户端（含商店与社区域 Cookie）
+            login: 完成扫码换取的 SteamWebLogin（Cookie Jar 与 client 相同）
+            cookies: 商店域 Cookie
+            tokens: 扫码换取的 AuthTokens（含登录名与 access_token）
+
+        Returns:
+            :class:`AccountBinder` 返回的 BoundProfile。
+        """
+        steam_id = str(getattr(login, "last_steam_id", "") or "")
+        if not steam_id and tokens is not None:
+            steam_id = SteamPasswordLogin._steam_id_from_token(tokens) or ""
+        steam_id = validate_steam_id64(steam_id)
+        account_name = str(getattr(tokens, "account_name", "") or "").strip()
+        account = _resolve_or_create_account(
+            ctx,
+            label=None,
+            steam_id64=steam_id,
+            account_name=account_name or "steam",
+            guard_enabled=False,
+        )
+        community = login.collect_domain_cookies("steamcommunity.com")
+        # 复用同一 HTTP 客户端：Cookie 已在其 Cookie Jar 中，仅用于钱包/Web API Key 自动发现
+        binder_login = SteamPasswordLogin(client)
+        return AccountBinder(ctx, binder_login).bind(
+            account.id,
+            steam_id64=steam_id,
+            account_name_hint=account_name or None,
+            cookies=cookies,
+            community_cookies=community or None,
+            access_token=getattr(tokens, "access_token", None) if tokens is not None else None,
+            auto_bind=True,
+            create_api_key=False,
+        )
 
     def qr_svg(self) -> Optional[bytes]:
         """当前二维码 SVG；无有效二维码返回 None。"""
@@ -218,10 +354,12 @@ class LoginController:
     def stop(self) -> Dict[str, Any]:
         """停止当前扫码登录。"""
         with self._lock:
-            if self._orchestrator is not None and not self._orchestrator.snapshot()["done"]:
-                self._orchestrator.stop()
-                self._orchestrator.wait(5.0)
-            return self.status()
+            self._stop_requested = True
+            orchestrator = self._orchestrator
+        if orchestrator is not None and not orchestrator.snapshot()["done"]:
+            orchestrator.stop()
+            orchestrator.wait(5.0)
+        return self.status()
 
     def reset(self) -> Dict[str, Any]:
         """清空扫码登录缓存/错误状态，回到干净的初始提示页。"""
@@ -233,6 +371,9 @@ class LoginController:
             self._orchestrator = None
             self._saved = []
             self._error = None
+            self._profile = None
+            self._job = None
+            self._job_finished = True
         return self.status()
 
 
@@ -243,8 +384,9 @@ class PasswordLoginController:
     ``status`` / ``result`` 只暴露脱敏后的绑定摘要。
     """
 
-    def __init__(self, config_path: Optional[Path]) -> None:
+    def __init__(self, config_path: Optional[Path], jobs: Optional[JobManager] = None) -> None:
         self._config_path = config_path
+        self._jobs = jobs
         self._lock = threading.RLock()
         self._code_event = threading.Event()
         self._code_value: Optional[str] = None
@@ -256,6 +398,7 @@ class PasswordLoginController:
         self._needs_code = False
         self._error: Optional[str] = None
         self._result: Optional[Dict[str, Any]] = None
+        self._job: Optional[Any] = None
 
     def status(self) -> Dict[str, Any]:
         """当前密码登录会话状态。"""
@@ -267,19 +410,33 @@ class PasswordLoginController:
                 "needs_code": self._needs_code,
                 "error": self._error,
                 "result": self._result,
+                "job_id": self._job.id if self._job is not None else None,
             }
 
     def _set_state(self, message: str) -> None:
         with self._lock:
             self._state = message
+            job = self._job
         logger.info("账号密码登录状态：%s", message)
+        if job is not None:
+            job.log(message)
+            if "登录成功" in message:
+                job.set_progress(70, "登录成功，正在自动获取并绑定账号信息…")
+            elif "需要 Steam Guard" in message or "等待 Steam Guard" in message:
+                job.set_progress(35, "等待 Steam Guard 令牌 / 手机确认")
+            elif "确认登录" in message:
+                job.set_progress(40, "请在手机 Steam 令牌中确认登录")
 
     def _provide_code(self, _session: Any) -> Optional[str]:
         """等待用户在界面提交 5 位 Steam Guard 令牌/邮箱验证码。"""
         with self._lock:
             self._needs_code = True
-            self._state = "请输入 5 位 Steam Guard 令牌或邮箱验证码"
+            self._state = "请输入 5 位 Steam Guard 令牌或邮箱验证码（也可在手机 Steam 令牌上直接点「确认」完成登录）"
+            job = self._job
             self._code_event.clear()
+        if job is not None:
+            job.set_progress(35, "等待输入 Steam Guard 令牌 / 手机确认")
+            job.log("Steam 要求验证：请输入 5 位令牌 / 邮箱验证码，或在手机 Steam 令牌中直接确认登录")
         while not self._stop.is_set():
             if self._code_event.wait(0.3):
                 with self._lock:
@@ -322,6 +479,7 @@ class PasswordLoginController:
             self._result = None
             self._code_value = None
             self._thread = None
+            self._job = None
         return self.status()
 
     def start(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -369,6 +527,19 @@ class PasswordLoginController:
             self._needs_code = False
             self._error = None
             self._result = None
+            title_who = account_name or label or "Steam 账号"
+            self._job = (
+                self._jobs.track_external(
+                    "password-login",
+                    f"Steam 账号密码登录（{title_who}）",
+                    cancel_hook=self.stop,
+                )
+                if self._jobs is not None
+                else None
+            )
+            if self._job is not None:
+                self._job.set_progress(15, "正在发起 Steam 密码登录…")
+                self._job.log("开始账号密码登录（密码只在本机内存使用，不会写入日志）")
             self._thread = threading.Thread(
                 target=self._run,
                 name="steam-password-login",
@@ -479,6 +650,24 @@ class PasswordLoginController:
                 self._active = False
                 self._done = True
                 self._needs_code = False
+                job = self._job
+                result = self._result
+                error = self._error
+                stopped = self._stop.is_set()
+            if job is not None:
+                if result is not None:
+                    label = result.get("label") or ""
+                    message = f"登录并绑定成功：账号 [{label}]；请牢记该账号的登录名与密码"
+                    finish_external_job(
+                        job,
+                        status="success",
+                        result={"message": message, "account": result},
+                        message=message,
+                    )
+                elif stopped:
+                    finish_external_job(job, status="cancelled")
+                else:
+                    finish_external_job(job, status="failed", error=error or "登录失败")
             if client is not None:
                 try:
                     client.close()
@@ -542,8 +731,8 @@ class GuiServer(ThreadingHTTPServer):
         self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.jobs = JobManager(self.config_path)
         self.session_guard = SessionGuard(self.config_path)
-        self.login = LoginController(self.config_path)
-        self.password_login = PasswordLoginController(self.config_path)
+        self.login = LoginController(self.config_path, jobs=self.jobs)
+        self.password_login = PasswordLoginController(self.config_path, jobs=self.jobs)
         self.images = ImageCache(self.config_path)
         self.store_proxy = StoreProxy(self.config_path)
         self.static_dir = STATIC_DIR
@@ -1113,7 +1302,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         reference_note=cfg["baseline_text"],
                         cny_rate=cny_rate,
                         ratio=float(cfg["low_price_ratio"]),
-                        token_configured=bool(cfg["access_token_set"]),
+                        token_configured=bool(cfg["token_ok"] or cfg["access_token_set"]),
                     )
                 self._send_json({"appid": appid, "steampy": payload, "config": cfg})
                 return
@@ -1166,10 +1355,8 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(profile.public_dict())
                 return
             if path == "/api/login/start":
-                labels = body.get("labels")
-                if labels is not None and not isinstance(labels, list):
-                    raise ValueError("labels 需为账号别名数组")
-                status = self.server.login.start(labels)
+                # 只需扫码：账号在扫码确认后按 SteamID64 自动识别并绑定，无需预先勾选账号
+                status = self.server.login.start()
                 self._send_json(status)
                 return
             if path == "/api/login/stop":

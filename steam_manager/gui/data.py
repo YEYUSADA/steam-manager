@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -58,6 +59,12 @@ def base_symbol(ctx: AppContext) -> str:
 
 
 _AUTO_REFRESH_LOCK = threading.Lock()
+
+# 自动比价时 SteamPY 的节流秒数：同一 AppID 短时间内反复进入商店页不重复联网查询；
+# 显式「刷新各区价格」与「查 SteamPY」按钮始终实时查询（throttle_seconds=0）。
+STEAMPY_AUTO_THROTTLE_SECONDS = 60.0
+# 并行抓取各账号地区报价的最大线程数（httpx.Client 线程安全）
+_QUOTE_FETCH_WORKERS = 6
 
 
 def format_base_price(symbol: str, value: Optional[float]) -> str:
@@ -269,19 +276,32 @@ def _steampy_payload(
     if is_cheaper and current and current > 0 and key_base is not None:
         discount_pct = int(round((1 - key_base / current) * 100))
     game_id = row.get("game_id")
+    row_message = str(row.get("message") or "").strip()
     if quotes:
         quotes_message = ""
-    elif token_configured:
-        quotes_message = "SteamPY 当前暂无在售 CDK 报价"
-    else:
+    elif not token_configured:
         quotes_message = "未检测到本机 SteamPY 登录态，无法获取在售 CDK 报价"
+    else:
+        # 令牌有效：优先沿用同步时记录的原因（暂无在售 / 未录入 / 登录失效），否则给默认说明
+        quotes_message = row_message or "SteamPY 当前暂无在售 CDK 报价"
+    if has_cdk:
+        status = "cdk"
+    elif not token_configured:
+        status = "no_token"
+    elif "登录" in quotes_message or "失效" in quotes_message or "令牌" in quotes_message:
+        status = "auth"
+    elif "暂未录入" in quotes_message or "未收录" in quotes_message:
+        status = "unlisted"
+    else:
+        status = "empty"
     return {
         "found": found,
         "has_cdk": has_cdk,
+        "status": status,
         "quotes": quotes,
         "quotes_message": quotes_message,
         "quotes_count": len(quotes),
-        "message": "" if has_cdk else (row.get("message") or quotes_message),
+        "message": "" if has_cdk else quotes_message,
         "key_price_cny": key_cny,
         "key_price": key_base,
         "cheapest_price": key_base,
@@ -433,7 +453,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
                 reference_note=py_ref_note,
                 cny_rate=py_cny_rate,
                 ratio=py_ratio,
-                token_configured=bool(py_cfg["access_token_set"]),
+                token_configured=bool(py_cfg["token_ok"] or py_cfg["access_token_set"]),
             )
             if py_enabled
             else None
@@ -945,6 +965,7 @@ def build_store_compare(
               否则自动联网检索（无需用户手动点“查询各区价格”）
     """
     appid = int(appid)
+    explicit_refresh = bool(refresh)
     accounts = ctx.repos.accounts.list_all(enabled_only=True)
     labels = {a.id: a.label for a in accounts}
     accounts_meta = {a.id: _account_meta(a) for a in accounts}
@@ -968,23 +989,36 @@ def build_store_compare(
             if currencies:
                 service.scanner.rates.refresh_daily(currencies)
             ts = now_iso()
-            quotes = []
-            for account in accounts:
-                country = account.country_code
-                if not country:
-                    continue
+            targets = [a for a in accounts if a.country_code]
+
+            def _fetch(account: Any) -> Tuple[Any, Optional[Dict[int, Any]], str]:
                 try:
                     prices = ctx.store_api.get_prices_bulk(
-                        [appid], country, default_currency=account.wallet_currency
+                        [appid], account.country_code, default_currency=account.wallet_currency
                     )
-                except SteamError as exc:
-                    errors.append(f"[{account.label}] 查询价格失败：{exc}")
+                    return account, prices, ""
+                except SteamError as exc:  # 单个账号失败不影响其他账号
+                    return account, None, str(exc)
+
+            if len(targets) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=min(_QUOTE_FETCH_WORKERS, len(targets)),
+                    thread_name_prefix="store-quote",
+                ) as pool:
+                    fetched = list(pool.map(_fetch, targets))
+            else:
+                fetched = [_fetch(a) for a in targets]
+            quotes = []
+            for account, prices, err in fetched:
+                if err or prices is None:
+                    errors.append(f"[{account.label}] 查询价格失败：{err}")
                     continue
                 quotes.append(
                     service.scanner._build_quote(
                         account, appid, prices.get(appid), source="store_compare", ts=ts
                     )
                 )
+            # 数据库写入统一回到主线程（SQLite 连接不可跨线程使用）
             if quotes:
                 ctx.repos.wishlist.upsert_quotes(quotes)
             try:
@@ -1072,8 +1106,9 @@ def build_store_compare(
     py_cfg = steampy_config(ctx)
     py_payload = None
     if py_cfg["enabled"]:
-        # 按需求实时更新：进入游戏页（auto）与显式刷新都即时查询 SteamPY
-        py_row = query_steampy_for_app(ctx, appid, throttle_seconds=0.0)
+        # 显式刷新即时查询；自动检索（进入游戏页）在节流窗口内复用刚查到的结果，避免反复联网
+        throttle = 0.0 if explicit_refresh else STEAMPY_AUTO_THROTTLE_SECONDS
+        py_row = query_steampy_for_app(ctx, appid, throttle_seconds=throttle)
         py_ref, py_ref_baseline, py_ref_note = steampy_reference_price(
             ctx, offers_raw, {a.id: a.country_code for a in accounts}, lowest_price
         )
@@ -1085,7 +1120,7 @@ def build_store_compare(
             reference_note=py_ref_note,
             cny_rate=cny_per_base(ctx),
             ratio=float(py_cfg["low_price_ratio"]),
-            token_configured=bool(py_cfg["access_token_set"]),
+            token_configured=bool(py_cfg["token_ok"] or py_cfg["access_token_set"]),
         )
     return {
         "appid": appid,

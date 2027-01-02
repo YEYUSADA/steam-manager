@@ -11,6 +11,7 @@ import pytest
 from steam_manager.config import Config
 from steam_manager.steampy.client import (
     PurchaseOption,
+    SteamPyAuthError,
     SteamPyClient,
     SteamPyError,
     extract_purchase_options,
@@ -780,3 +781,118 @@ def test_detect_token_endpoint_never_returns_token(gui_server, monkeypatch):
     assert status == 200 and res["ok"] is True and "自动获取" in res["source"]
     assert "secret-token-value" not in str(res)
     assert res["config"]["token_ok"] is True
+
+
+# ---------------------------------------------------------------------- v0.7.5：侧栏常显 / 登录失效 / 节流
+def test_list_quotes_auth_expired_is_distinct_from_no_listing():
+    """SteamPY 判定登录失效时应抛 SteamPyAuthError，且价格结果带 auth_expired 标记。"""
+    options = [PurchaseOption("subid", "1")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "getGame" in str(request.url):
+            return httpx.Response(200, json=_py_json(key=22.0, market=30.0, dai=28.0, gid="gid-auth"))
+        assert "listSale" in str(request.url)
+        return httpx.Response(200, json={"code": 401, "success": False, "message": "登录已失效,请重新登录"})
+
+    client = SteamPyClient(client=_client(handler), access_token="expired-tok")
+    with pytest.raises(SteamPyAuthError) as err:
+        client.list_quotes("gid-auth")
+    assert "登录已失效" in str(err.value)
+
+    best = client.get_best_price(1, options)
+    assert best.auth_expired is True and best.key_price is None and best.has_cdk is False
+    assert "登录已失效" in best.quotes_message and "暂无在售" not in best.quotes_message
+
+
+def _no_cdk_ctx(tmp_path):
+    """含“令牌有效但无在售 CDK”记录与一个无 CDK 报价的账号上下文。"""
+    from steam_manager.cli.context import AppContext
+    from steam_manager.gui import data as gui_data
+
+    ctx = AppContext.create(tmp_path / "cfg" / "config.yaml")
+    ctx.config.set("steampy.enabled", True, save=False)
+    ctx.config.save()
+    ctx.repos.accounts.add(label="main", steam_id64="76561198000000001", account_name="main", wallet_country="cn", wallet_currency="CNY")
+    ts = now_iso()
+    ctx.repos.steampy.upsert(
+        4001890, sub_id="1404378", price_kind="subid", key_price=None,
+        game_id="gid-4001890", found=True, message="SteamPY 当前暂无在售 CDK 报价",
+        quotes_json="[]", options_json='[{"kind":"subid","id":"1404378"}]', fetched_at=ts,
+    )
+    ctx.repos.settings.set_json("steampy_token_status", {"ok": True, "source": "测试令牌"})
+    return ctx, gui_data
+
+
+def test_steampy_payload_marks_no_cdk_state_instead_of_missing_token(tmp_path):
+    """令牌有效但无在售 CDK：payload 状态为 empty，文案不再是“未检测到登录态”。"""
+    ctx, gui_data = _no_cdk_ctx(tmp_path)
+    try:
+        row = ctx.repos.steampy.get(4001890)
+        cfg = gui_data.steampy_config(ctx)
+        assert cfg["token_ok"] is True and cfg["access_token_set"] is False
+        payload = gui_data._steampy_payload(
+            row, min_price=14.43, reference_price=20.46, reference_baseline="cn",
+            reference_note="国区实际价格", cny_rate=1.0, ratio=0.7,
+            token_configured=bool(cfg["token_ok"] or cfg["access_token_set"]),
+        )
+        assert payload["found"] is False and payload["has_cdk"] is False
+        assert payload["status"] == "empty"
+        assert payload["quotes_message"] == "SteamPY 当前暂无在售 CDK 报价"
+        assert "登录态" not in payload["quotes_message"]
+        assert payload["url"].endswith("gid-4001890")
+    finally:
+        ctx.close()
+
+
+def test_store_compare_auto_always_returns_steampy_block_for_no_cdk_game(gui_server, monkeypatch):
+    """商店侧栏对“无在售 CDK”的游戏也必须返回 SteamPY 区块（此前 found=False 会被前端吞掉）。"""
+    from steam_manager.gui.server import _quiet_context
+    from tests.test_gui import http_json
+
+    with _quiet_context(gui_server.config_path) as ctx:
+        ctx.repos.settings.set_json("steampy_token_status", {"ok": True, "source": "测试令牌"})
+        ts = now_iso()
+        ctx.repos.steampy.upsert(
+            620, sub_id="14", found=True, message="SteamPY 当前暂无在售 CDK 报价",
+            quotes_json="[]", fetched_at=ts,
+        )
+    status, cmp = http_json(gui_server, "/api/store/compare", method="POST", body={"appid": 620, "auto": True})
+    assert status == 200 and cmp["steampy"] is not None
+    assert cmp["steampy"]["has_cdk"] is False and cmp["steampy"]["status"] == "empty"
+    assert "暂无在售 CDK" in cmp["steampy"]["quotes_message"]
+
+    status, res = http_json(gui_server, "/api/steampy/query", method="POST", body={"appid": 620, "reference_price": 99})
+    assert status == 200 and res["steampy"]["status"] == "empty"
+
+
+def test_store_compare_auto_throttles_steampy_but_manual_refresh_is_live(tmp_path, monkeypatch):
+    """自动检索复用 60 秒内的 SteamPY 结果；显式刷新各区价格时实时查询（throttle=0）。"""
+    from steam_manager.cli.context import AppContext
+    from steam_manager.gui import data as gui_data
+    from steam_manager.steam_api.endpoints import PriceInfo, StoreApi
+    from steam_manager.storage.models import PriceQuote
+
+    ctx = AppContext.create(tmp_path / "cfg2" / "config.yaml")
+    ctx.config.set("steampy.enabled", True, save=False)
+    ctx.config.save()
+    acc = ctx.repos.accounts.add(label="main", steam_id64="76561198000000002", account_name="main", wallet_country="cn", wallet_currency="CNY")
+    ts = now_iso()
+    ctx.repos.wishlist.upsert_quotes([PriceQuote(acc.id, 4001890, 2046, "CNY", 20.46, True, "cn", "store_compare", ts)])
+    calls = []
+
+    def fake_query(c, appid, **kw):
+        calls.append((appid, kw.get("throttle_seconds")))
+        return c.repos.steampy.get(int(appid))
+
+    monkeypatch.setattr(gui_data, "query_steampy_for_app", fake_query)
+    monkeypatch.setattr(
+        StoreApi, "get_prices_bulk",
+        lambda self, appids, country_code, default_currency=None: {int(a): PriceInfo(int(a), True, "CNY", 2046) for a in appids},
+    )
+    monkeypatch.setattr(StoreApi, "get_localized_names", lambda self, appids, **kw: {})
+    try:
+        gui_data.build_store_compare(ctx, 4001890, auto=True)
+        gui_data.build_store_compare(ctx, 4001890, refresh=True)
+    finally:
+        ctx.close()
+    assert calls == [(4001890, 60.0), (4001890, 0.0)]

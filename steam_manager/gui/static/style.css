@@ -730,9 +730,12 @@ h3.section-label:first-child { margin-top: 0; }
 
 /* SteamPY 在售报价列表（愿望单详情 / 商店侧栏） */
 .py-quotes { margin-top: 8px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.py-quotes-title { padding: 5px 10px; font-size: 11.5px; font-weight: 700; color: #9fb4c6;
+.py-quotes-title { display: flex; justify-content: space-between; gap: 8px; padding: 5px 10px; font-size: 11.5px; font-weight: 700; color: #9fb4c6;
   background: rgba(255, 255, 255, 0.04); border-bottom: 1px solid var(--line); }
 .py-quotes.compact .py-quotes-title { font-size: 11px; }
+.py-quotes.compact { margin-top: 7px; }
+.py-quotes.compact .py-quote { padding: 3px 9px; gap: 7px; font-size: 11.5px; }
+.py-quotes.compact .py-quote .rank { flex-basis: 12px; }
 .py-quote { display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-size: 12px;
   color: #b7c8d6; border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
 .py-quote:last-child { border-bottom: none; }
@@ -751,3 +754,49 @@ h3.section-label:first-child { margin-top: 0; }
   border: 1px solid var(--line); background: rgba(255,255,255,0.04); color: #b7c8d6; }
 .py-token-status.ok { color: #c9ec67; border-color: rgba(164,208,7,0.35); background: rgba(164,208,7,0.08); }
 .py-token-status.warn { color: #f4d6a8; border-color: rgba(229,181,103,0.35); background: rgba(229,181,103,0.08); }
+
+
+/* SteamPY 区块（商店右侧边栏 / 愿望单详情共用） */
+.cmp-py { margin: 10px 0 2px; }
+.py-box { border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font-size: 12px; line-height: 1.6;
+  color: #b7c8d6; background: rgba(255, 255, 255, 0.035); }
+.py-box.cheaper { border-color: rgba(164, 208, 7, 0.4); background: rgba(164, 208, 7, 0.07); }
+.py-box.lowkey { border-color: rgba(255, 196, 0, 0.55);
+  background: linear-gradient(135deg, rgba(255, 196, 0, 0.11), rgba(164, 208, 7, 0.06)); }
+.py-box.py-box-none { background: rgba(255, 255, 255, 0.02); border-style: dashed; }
+.py-box-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.py-box .py-brand { font-weight: 750; letter-spacing: 0.4px; color: #7cc8a0; }
+.py-box .py-big { font-size: 17px; font-weight: 750; line-height: 1.2; color: #e8f2fb; font-variant-numeric: tabular-nums; }
+.py-box.cheaper .py-big { color: #c9ec67; }
+.py-box.lowkey .py-big { color: #ffd76a; }
+.py-box .py-tags { display: inline-flex; gap: 5px; flex-wrap: wrap; margin-left: auto; }
+.py-box .py-off { padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: rgba(164, 208, 7, 0.16); color: #c9ec67; }
+.py-box .py-lowkey-tag { padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 750; color: #1c1300;
+  background: linear-gradient(180deg, #ffd45a 0%, #f0a500 100%); }
+.py-box .py-sub { color: #9fb4c6; }
+.py-box-loading .spinner { width: 12px; height: 12px; }
+.py-box-note { margin-top: 4px; color: #8fa4b6; font-size: 11.5px; line-height: 1.65; }
+.py-box-foot { display: flex; align-items: center; gap: 8px; margin-top: 7px; padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08); }
+.py-box-foot .py-link { color: #8fd0ff; font-size: 11.5px; text-decoration: none; }
+.py-box-foot .py-link:hover { text-decoration: underline; }
+.py-box-foot .py-stamp { color: #7d93a6; font-size: 11px; margin-left: auto; }
+
+/* 登录结果 / 请牢记密码提醒 */
+.login-state-line { line-height: 1.9; color: #c7d5e0; font-size: 13px; }
+.login-confirm-hint { margin-top: 8px; padding: 8px 11px; border-radius: 6px; font-size: 12px; line-height: 1.7;
+  color: #cfe6ff; background: rgba(102, 192, 244, 0.1); border: 1px solid rgba(102, 192, 244, 0.3); }
+.login-done { margin-top: 10px; padding: 11px 12px; border-radius: 8px; border: 1px solid rgba(164, 208, 7, 0.35);
+  background: rgba(164, 208, 7, 0.07); }
+.login-done-title { color: #c9ec67; font-weight: 700; font-size: 13.5px; margin-bottom: 8px; }
+.login-done-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+@media (max-width: 640px) { .login-done-grid { grid-template-columns: 1fr; } }
+.login-done-grid > div { display: flex; flex-direction: column; gap: 1px; padding: 6px 9px; border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04); }
+.login-done-grid span { color: var(--muted); font-size: 11px; }
+.login-done-grid b { color: #e9f3fc; font-size: 13px; word-break: break-all; }
+.login-remind { margin-top: 9px; padding: 9px 11px; border-radius: 6px; font-size: 12px; line-height: 1.75;
+  color: #ffe4a6; background: rgba(255, 196, 0, 0.1); border: 1px solid rgba(255, 196, 0, 0.4); }
+.login-remind b { color: #ffd76a; }
+.login-remind > div { margin-top: 3px; color: #f3dcb0; }

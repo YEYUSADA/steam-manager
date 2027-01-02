@@ -43,6 +43,8 @@ _BROWSER_ROOTS = (
 )
 
 _CACHE_TTL = 600.0
+# 未找到/已失效时的短期负缓存：避免每次同步都全量重读浏览器 LevelDB 文件
+_NEGATIVE_TTL = 60.0
 _cache_lock = threading.Lock()
 _cache: Tuple[float, Optional[str], str] = (0.0, None, "")
 
@@ -129,8 +131,12 @@ def discover_browser_access_token(
     global _cache
     with _cache_lock:
         cached_at, cached_token, cached_source = _cache
-        if not force and cached_token and (time.monotonic() - cached_at) < _CACHE_TTL:
-            return cached_token, cached_source
+        age = time.monotonic() - cached_at
+        if not force and cached_source:
+            if cached_token and age < _CACHE_TTL:
+                return cached_token, cached_source
+            if not cached_token and age < _NEGATIVE_TTL:
+                return None, cached_source
 
     candidates = _extract_candidates()
     if not candidates:

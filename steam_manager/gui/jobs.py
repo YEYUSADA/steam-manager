@@ -74,6 +74,7 @@ class Job:
     _confirm_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _confirm_value: Optional[bool] = None
     _runner: Any = field(default=None, repr=False)
+    _cancel_hook: Any = field(default=None, repr=False)
 
     def log(self, text: str, level: str = "info") -> None:
         """追加一行日志，并同步写入带时间戳的后台运行日志（cmd 窗口 + 日志文件）。"""
@@ -185,6 +186,43 @@ class Job:
         }
 
 
+def finish_external_job(
+    job: Job,
+    *,
+    status: str,
+    result: Optional[Dict[str, Any]] = None,
+    error: Optional[str] = None,
+    message: str = "",
+) -> None:
+    """结束一个由交互式流程驱动的任务条目（见 :meth:`JobManager.track_external`）。
+
+    Args:
+        job: 任务对象
+        status: ``success`` / ``failed`` / ``cancelled``
+        result: 成功时的结果摘要
+        error: 失败原因
+        message: 成功时显示的一句话结果（也写入日志）
+    """
+    with job._lock:
+        if job.status in ("success", "failed", "cancelled"):
+            return
+        job.status = status
+        job.result = result if status == "success" else None
+        job.error = error if status == "failed" else None
+        job.finished_at = now_iso()
+        job.needs_confirm = False
+        job._cancel_hook = None
+        if status == "success":
+            job.progress = 100
+            job.progress_text = "已完成"
+    if status == "success":
+        job.log(message or "任务完成。", "success")
+    elif status == "failed":
+        job.log(error or "任务失败", "error")
+    else:
+        job.log("任务已终止", "warn")
+
+
 class JobManager:
     """后台任务队列：提交即入队，串行执行（避免并发修改 Steam 状态），支持取消与进度查询。"""
 
@@ -254,6 +292,7 @@ class JobManager:
 
     def cancel(self, job_id: str) -> Dict[str, Any]:
         """取消排队中的任务，或请求终止正在运行的任务。"""
+        hook = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
@@ -274,8 +313,47 @@ class JobManager:
                 if job.status != "cancelling":
                     job.status = "cancelling"
                     job.log("收到终止指令，正在安全中止当前步骤…", "warn")
+                hook = job._cancel_hook
+                snapshot = job.snapshot()
+            else:
                 return job.snapshot()
-            return job.snapshot()
+        if hook is not None:
+            # 交互式外部任务（扫码/密码登录）：终止任务即停止登录流程（锁外调用，避免阻塞队列查询）
+            try:
+                hook()
+            except Exception as exc:  # noqa: BLE001 - 终止钩子失败不影响取消结果
+                logger.debug("任务 [%s] 的取消钩子执行失败：%s", job_id, exc)
+        return snapshot
+
+    def track_external(
+        self,
+        kind: str,
+        title: str,
+        *,
+        cancel_hook: Optional[Callable[[], None]] = None,
+    ) -> Job:
+        """登记一个由交互式流程（扫码/密码登录）驱动的任务队列条目。
+
+        这类任务不占用串行执行槽（不阻塞也不被其他任务阻塞），只用于在任务队列中
+        展示进度/日志，并允许用户从任务队列终止它（触发 ``cancel_hook``）。
+        调用方负责在流程结束时调用 :func:`finish_external_job` 收尾。
+        """
+        with self._lock:
+            self._seq += 1
+            job = Job(id=f"j{self._seq:04d}-{int(time.time())}", kind=kind, title=title)
+            job.status = "running"
+            job.started_at = now_iso()
+            job._cancel_hook = cancel_hook
+            job.log("任务已加入队列（交互式流程，实时同步进度）")
+            job.log("开始执行任务…")
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+            while len(self._order) > self._max_jobs:
+                old_id = self._order.pop(0)
+                self._jobs.pop(old_id, None)
+                if old_id in self._pending:
+                    self._pending.remove(old_id)
+            return job
 
     def _pump_locked(self) -> None:
         """在所有排队任务中启动下一个（调用方需持有 self._lock）。"""

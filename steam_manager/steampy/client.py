@@ -39,6 +39,8 @@ STEAM_APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails"
 
 # SteamPY 用 0.10 表示“该选项暂无 CDK 报价”，低于/等于此值一律视为无 CDK
 NO_CDK_PRICE = 0.10
+# 登录令牌失效时给用户的可操作提示（与“令牌有效但暂无在售”区分开）
+AUTH_EXPIRED_MESSAGE = "SteamPY 登录已失效，请先在浏览器重新登录 steampy.com 后点「重新检测本地登录态」"
 # 单个 AppID 最多尝试的购买选项数（主 subid 优先，再依次 bundleid）
 MAX_OPTIONS = 8
 
@@ -68,6 +70,10 @@ _OPTION_RE = re.compile(
 
 class SteamPyError(RuntimeError):
     """SteamPY 接口请求或解析失败。"""
+
+
+class SteamPyAuthError(SteamPyError):
+    """SteamPY 登录令牌缺失或已失效（需要用户在浏览器重新登录 steampy.com）。"""
 
 
 @dataclass(frozen=True)
@@ -179,6 +185,7 @@ class SteamPyPrice:
     error: bool = False  # True 表示所有选项均因网络/响应异常而失败（应重试，不应当作“未录入”缓存）
     quotes: Tuple["SteamPyQuote", ...] = ()  # 当前在售 CDK 报价（价格升序，最多前 5）
     quotes_message: str = ""  # 报价列表获取失败原因（空表示成功）
+    auth_expired: bool = False  # True 表示 SteamPY 判定登录令牌已失效（应清空本地令牌缓存）
 
     @property
     def has_cdk(self) -> bool:
@@ -468,7 +475,7 @@ class SteamPyClient:
         """查询某游戏当前在售 CDK 报价（价格升序，最多 ``page_size`` 条）。
 
         接口 ``GET /xboot/steamKeySale/listSale`` 需要 SteamPY 登录（``accessToken`` 头）；
-        未配置令牌或令牌失效时返回空元组（不抛异常，由调用方提示）。
+        未配置令牌时返回空元组（不抛异常，由调用方提示）。
 
         Args:
             game_id: SteamPY 内部游戏 ID（来自 ``getGame`` 响应的 ``id`` 字段）
@@ -476,6 +483,11 @@ class SteamPyClient:
 
         Returns:
             按单价升序排列的报价元组；未登录/无报价/解析失败时返回空元组。
+
+        Raises:
+            SteamPyAuthError: 令牌存在但 SteamPY 判定登录已失效（HTTP 401/403 或
+                响应体 ``success=false, code=401``）。与「令牌有效但暂无在售」区分开，
+                避免界面把登录过期误报成「暂无在售报价」。
         """
         if not self.access_token or not game_id:
             return ()
@@ -494,12 +506,19 @@ class SteamPyClient:
             response = self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError:
             return ()
+        if response.status_code in (401, 403):
+            raise SteamPyAuthError(AUTH_EXPIRED_MESSAGE)
         if response.status_code != 200:
             return ()
         try:
             payload = response.json()
         except ValueError:
             return ()
+        if isinstance(payload, dict) and not payload.get("success", True):
+            code = payload.get("code")
+            message = str(payload.get("message") or "")
+            if code in (401, 403, 302) or "登录" in message:
+                raise SteamPyAuthError(AUTH_EXPIRED_MESSAGE)
         result = payload.get("result") if isinstance(payload, dict) else None
         content = result.get("content") if isinstance(result, dict) else None
         if not isinstance(content, list):
@@ -526,7 +545,7 @@ class SteamPyClient:
                     price=price,
                     discount=discount,
                     stock=stock,
-                    sale_id=str(row.get("id") or "") or None,
+                    sale_id=str(row.get("saleId") or row.get("id") or "") or None,
                 )
             )
         out.sort(key=lambda q: q.price)
@@ -600,22 +619,32 @@ class SteamPyClient:
         # 后者可能滞后（实测《黑神话：悟空》曾返回 ¥399 而页面实际在售 ¥171），因此有令牌时一律以在售报价为准。
         quotes: Tuple[SteamPyQuote, ...] = ()
         quotes_message = ""
+        auth_expired = False
         quotes_game_id = best_cdk_price.game_id if best_cdk_price.has_cdk else base_price.game_id
         key_price = best_cdk_price.key_price
         if self.access_token:
             if quotes_game_id:
-                quotes = self.list_quotes(quotes_game_id)
+                try:
+                    quotes = self.list_quotes(quotes_game_id)
+                except SteamPyAuthError as exc:
+                    quotes = ()
+                    auth_expired = True
+                    quotes_message = str(exc)
                 if quotes:
                     key_price = quotes[0].price  # list_quotes 已按价格升序
                 else:
                     key_price = None  # 令牌有效但无在售 CDK，不能拿过期的聚合价冒充
-                    quotes_message = "SteamPY 当前暂无在售 CDK 报价"
+                    if not quotes_message:
+                        quotes_message = "SteamPY 当前暂无在售 CDK 报价"
             else:
                 quotes_message = "缺少 SteamPY 游戏 ID，无法查询在售报价"
         else:
             quotes_message = "未检测到本机 SteamPY 登录态，无法获取在售 CDK 报价"
 
-        message = "" if key_price is not None else "SteamPY 当前暂无在售 CDK 报价"
+        if key_price is not None:
+            message = ""
+        else:
+            message = quotes_message or "SteamPY 当前暂无在售 CDK 报价"
         return SteamPyPrice(
             appid=appid,
             sub_id=best_cdk_option.id if best_cdk_price.has_cdk else base_option.id,
@@ -630,6 +659,7 @@ class SteamPyClient:
             options_total=len(todo),
             quotes=quotes,
             quotes_message=quotes_message,
+            auth_expired=auth_expired,
         )
 
     def close(self) -> None:
