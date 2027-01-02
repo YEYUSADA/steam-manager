@@ -20,7 +20,7 @@ from steam_manager.steampy.client import (
     options_to_json,
     parse_game_response,
 )
-from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY, sync_steampy_prices
+from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY, SteampySyncReport, sync_steampy_prices
 from steam_manager.storage.db import now_iso
 from steam_manager.storage.models import PriceQuote, WishlistItem
 
@@ -28,7 +28,7 @@ from steam_manager.storage.models import PriceQuote, WishlistItem
 def _config(data=None) -> Config:
     base = {
         "steampy": {
-            "enabled": True, "low_price_ratio": 0.7, "cache_hours": 24,
+            "enabled": True, "low_price_ratio": 0.7, "cache_hours": 0,
             "sub_cache_days": 30, "delay_seconds": 0, "max_workers": 1,
         },
         "http": {"proxy": "", "timeout_seconds": 5.0},
@@ -190,7 +190,7 @@ def test_sync_steampy_prices_fetches_html_options_caches_and_forces(repos):
         calls["steampy"] += 1
         return httpx.Response(200, json=_py_json(key=12.5, market=19.99, dai=15.2, gid="Game620"))
 
-    ctx = SimpleNamespace(config=_config(), repos=repos)
+    ctx = SimpleNamespace(config=_config({"steampy": {"cache_hours": 24}}), repos=repos)
     now = datetime(2027, 1, 2, 10, 0, 0)
     progress = []
     with _client(handler) as client:
@@ -483,3 +483,191 @@ def test_sync_steampy_respects_cancel_check(repos):
         with pytest.raises(StopNow):
             sync_steampy_prices(ctx, [1, 2, 3], http_client=client, cancel_check=cancel_check)
     assert repos.steampy.all() == {}
+
+
+# ---------------------------------------------------------------------- v0.7.2：参照价 / 实时 / 5 轮扫描
+def test_steampy_baseline_cn_vs_lowest(tmp_path):
+    """参照价可选国区实际价格（默认）或所有地区账户最低价，低价 Key 判定随之变化。"""
+    from steam_manager.cli.context import AppContext
+    from steam_manager.gui.data import build_wishlist
+
+    def make(baseline: str, folder: str):
+        ctx = AppContext.create(tmp_path / folder / "config.yaml")
+        ctx.config.set("steampy.enabled", True, save=False)
+        ctx.config.set("steampy.baseline", baseline, save=False)
+        ctx.config.set("steampy.low_price_ratio", 0.70, save=False)
+        ctx.config.save()
+        cn = ctx.repos.accounts.add(
+            label="cn", steam_id64="76561198000000001", account_name="cn",
+            wallet_country="cn", wallet_currency="CNY",
+        )
+        tr = ctx.repos.accounts.add(
+            label="tr", steam_id64="76561198000000002", account_name="tr",
+            wallet_country="tr", wallet_currency="TRY",
+        )
+        ts = now_iso()
+        ctx.repos.wishlist.replace_wishlist(
+            cn.id, [WishlistItem(cn.id, 100, "Game", 0, None, ts)]
+        )
+        ctx.repos.wishlist.upsert_quotes(
+            [
+                PriceQuote(cn.id, 100, 10000, "CNY", 100.0, True, "cn", "wishlist_scan", ts),
+                PriceQuote(tr.id, 100, 2000, "USD", 40.0, True, "tr", "wishlist_scan", ts),
+            ]
+        )
+        ctx.repos.app_names.upsert_many({100: "比价游戏"})
+        ctx.repos.steampy.upsert(100, sub_id="1000", key_price=60.0, found=True, fetched_at=ts)
+        return ctx
+
+    # 默认 baseline=cn：参照价 100，60 <= 70 → 触发低价 Key
+    ctx_cn = make("cn", "cn")
+    try:
+        data_cn = build_wishlist(ctx_cn)
+    finally:
+        ctx_cn.close()
+    py_cn = data_cn["games"][0]["steampy"]
+    assert data_cn["steampy"]["baseline"] == "cn"
+    assert py_cn["reference_price"] == 100.0 and py_cn["reference_baseline"] == "cn"
+    assert py_cn["is_low_key"] is True
+
+    # baseline=lowest：参照价 40，60 > 28 → 不触发
+    ctx_low = make("lowest", "low")
+    try:
+        data_low = build_wishlist(ctx_low)
+    finally:
+        ctx_low.close()
+    py_low = data_low["games"][0]["steampy"]
+    assert py_low["reference_price"] == 40.0 and py_low["reference_baseline"] == "lowest"
+    assert py_low["is_low_key"] is False
+
+
+def test_steampy_default_config_is_realtime():
+    """默认配置：缓存 0 小时、参照价 cn、5 轮 / 60 秒自动扫描。"""
+    cfg = Config(data={})
+    assert cfg.get("steampy.cache_hours") == 0
+    assert cfg.get("steampy.baseline") == "cn"
+    assert cfg.get("steampy.live_rounds") == 5
+    assert cfg.get("steampy.live_interval_seconds") == 60
+
+
+def test_sync_steampy_realtime_never_uses_price_cache(repos):
+    """cache_hours=0 时每次扫描都会重新请求 SteamPY（仅复用购买选项）。"""
+    calls = {"html": 0, "steampy": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "store.steampowered.com":
+            calls["html"] += 1
+            return httpx.Response(200, text=_store_html(620, [("subid", "14")]))
+        calls["steampy"] += 1
+        return httpx.Response(200, json=_py_json(key=12.5, market=19.99, dai=15.2, gid="Game620"))
+
+    ctx = SimpleNamespace(config=_config({"steampy": {"cache_hours": 0}}), repos=repos)
+    with _client(handler) as client:
+        r1 = sync_steampy_prices(ctx, [620], http_client=client, now=datetime(2027, 1, 2, 10, 0, 0))
+        r2 = sync_steampy_prices(ctx, [620], http_client=client, now=datetime(2027, 1, 2, 10, 0, 10))
+    assert r1.queried == 1 and r2.queried == 1 and r1.from_cache == 0 and r2.from_cache == 0
+    assert calls == {"html": 1, "steampy": 2}
+
+
+def test_job_steampy_live_runs_max_rounds_and_stops(repos, monkeypatch):
+    """实时扫描任务最多 5 轮、轮间等待、完成后自动停止并记录日志。"""
+    from steam_manager.gui import jobs as gui_jobs
+
+    calls = []
+
+    def fake_sync(ctx, appids, **kw):
+        calls.append(list(appids))
+        if kw.get("cancel_check"):
+            kw["cancel_check"]()
+        return SteampySyncReport(enabled=True, total=len(appids), queried=len(appids), found=1)
+
+    monkeypatch.setattr(gui_jobs, "sync_steampy_prices", fake_sync)
+    ctx = SimpleNamespace(config=_config(), repos=repos)
+    job = gui_jobs.Job(id="j-live", kind="steampy-live", title="SteamPY 实时扫描")
+
+    class Stopper:
+        def __init__(self, interval):
+            self.interval = interval
+
+    monkeypatch.setattr(gui_jobs.time, "sleep", lambda s: None)
+    ts = now_iso()
+    acc = repos.accounts.add(label="main", steam_id64="76561198000000001", account_name="main")
+    repos.wishlist.replace_wishlist(acc.id, [WishlistItem(acc.id, 620, "Portal 2", 0, None, ts)])
+    result = gui_jobs.job_steampy_live(ctx, job, rounds=3, interval_seconds=2)
+    assert result["rounds_done"] == 3 and len(calls) == 3
+    assert job.progress == 100 and job.status != "failed"
+    assert any("自动停止" in line["text"] for line in job.lines)
+
+
+def test_job_steampy_live_can_cancel_between_rounds(repos, monkeypatch):
+    """轮间等待时收到终止指令应立即中止，不再执行下一轮。"""
+    from steam_manager.gui import jobs as gui_jobs
+
+    class StopNow(gui_jobs.JobCancelledError):
+        pass
+
+    calls = []
+
+    def fake_sync(ctx, appids, **kw):
+        calls.append(1)
+        return SteampySyncReport(enabled=True, total=len(appids))
+
+    monkeypatch.setattr(gui_jobs, "sync_steampy_prices", fake_sync)
+    monkeypatch.setattr(gui_jobs.time, "sleep", lambda s: (_ for _ in ()).throw(StopNow()))
+    ts = now_iso()
+    acc = repos.accounts.add(label="main", steam_id64="76561198000000001", account_name="main")
+    repos.wishlist.replace_wishlist(acc.id, [WishlistItem(acc.id, 620, "Portal 2", 0, None, ts)])
+    ctx = SimpleNamespace(config=_config(), repos=repos)
+    job = gui_jobs.Job(id="j-live2", kind="steampy-live", title="SteamPY 实时扫描")
+    with pytest.raises(gui_jobs.JobCancelledError):
+        gui_jobs.job_steampy_live(ctx, job, rounds=5, interval_seconds=3)
+    assert len(calls) == 1
+
+
+def test_config_api_baseline_and_auto_start_live_job(gui_server, monkeypatch):
+    """设置页切换参照价、校验非法值；开启开关时自动启动 5 轮实时扫描任务。"""
+    from steam_manager.gui import server as gui_server_mod
+    from tests.test_gui import http_json
+
+    monkeypatch.setattr(gui_server_mod, "job_steampy_live", lambda ctx, job, **kw: {"rounds_done": 5, **kw})
+    status, res = http_json(gui_server, "/api/config", method="POST", body={"steampy_enabled": False})
+    assert status == 200
+    status, err = http_json(gui_server, "/api/config", method="POST", body={"steampy_baseline": "invalid"})
+    assert status == 400 and "参照价" in err["error"]
+    status, res = http_json(
+        gui_server, "/api/config", method="POST",
+        body={"steampy_enabled": True, "steampy_baseline": "lowest"},
+    )
+    assert status == 200
+    assert res["config"]["steampy"]["baseline"] == "lowest"
+    assert res["config"]["steampy"]["cache_hours"] == 0
+    assert res.get("live_job") and res["live_job"]["kind"] == "steampy-live"
+
+    # 手动重启接口
+    status, job = http_json(gui_server, "/api/jobs/steampy-live", method="POST", body={})
+    assert status == 202 and job["kind"] == "steampy-live"
+
+
+def test_single_game_query_and_store_compare_steampy(gui_server, monkeypatch):
+    """单款游戏实时查询与商店侧比价均包含 SteamPY 数据。"""
+    from steam_manager.gui import data as gui_data
+    from tests.test_gui import http_json
+
+    monkeypatch.setattr(
+        gui_data,
+        "query_steampy_for_app",
+        lambda ctx, appid, **kw: {
+            "appid": appid, "sub_id": "14", "price_kind": "subid",
+            "key_price": 20.0, "market_price": 30.0, "dai_price": 25.0,
+            "game_id": "g620", "found": True, "message": "", "fetched_at": now_iso(),
+        },
+    )
+    status, res = http_json(
+        gui_server, "/api/steampy/query", method="POST", body={"appid": 620, "reference_price": 100}
+    )
+    assert status == 200 and res["steampy"]["key_price"] == 20.0
+    assert res["steampy"]["is_low_key"] is True and res["steampy"]["reference_price"] == 100.0
+
+    status, cmp = http_json(gui_server, "/api/store/compare", method="POST", body={"appid": 620, "auto": True})
+    assert status == 200 and cmp["steampy"] is not None and cmp["steampy"]["found"] is True
+    assert cmp["steampy_config"]["baseline"] == "cn"

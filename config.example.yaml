@@ -76,10 +76,15 @@ steam_api:
 steampy:
   # 是否在愿望单同步比价时拉取 SteamPY（steampy.com）的 CDK 最低价 / 代购价 / 市场价（人民币）
   enabled: true
-  # “低价 Key”判定阈值：CDK 最低价 ≤ 当前 Steam 最低价 × 该比例时高亮提示（默认 0.70 = 70%）
+  # “低价 Key”判定阈值：CDK 最低价 ≤ 参照价 × 该比例时高亮提示（默认 0.70 = 70%）
   low_price_ratio: 0.70
-  # 价格缓存有效小时数（期间再次扫描不会重复请求 SteamPY）
-  cache_hours: 24
+  # 低价 Key 参照价：cn=国区实际价格（默认）；lowest=所有地区账户最低价
+  baseline: cn
+  # 价格缓存小时数：0 表示实时数据，每次扫描都重新请求 SteamPY（默认 0）
+  cache_hours: 0
+  # 开启开关后自动连续实时扫描：最多 5 轮，每轮完成后间隔 60 秒，之后自动停止
+  live_rounds: 5
+  live_interval_seconds: 60
   # Steam 购买选项 subid 的缓存天数（subid 基本不会变）
   sub_cache_days: 30
   # 每个查询任务结束后的间隔秒数（独立于 Steam 请求限速）

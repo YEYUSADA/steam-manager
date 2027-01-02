@@ -843,3 +843,82 @@ def job_launch(ctx: AppContext, job: Job, *, appid: int, account_label: str) -> 
         job.log("用户未要求下载该游戏；Steam 已保持登录对应账号。", "warn")
         result["message"] = f"已切换到账号 [{account.label}]，未下载 {game_name}"
     return result
+
+
+def job_steampy_live(
+    ctx: AppContext,
+    job: "Job",
+    *,
+    rounds: int = 5,
+    interval_seconds: int = 60,
+) -> Dict[str, Any]:
+    """SteamPY 实时扫描任务：最多 N 轮，每轮完成后间隔 M 秒并自动停止。
+
+    数据不缓存（``force=True``），仅复用 Steam 商店的购买选项列表以减少重复请求。
+    每轮之间按秒等待并检查取消信号，用户随时可在任务队列终止。
+
+    Args:
+        ctx: 应用上下文
+        job: 后台任务对象（提供进度、日志与取消检查）
+        rounds: 最大扫描轮数（1~5，默认 5）
+        interval_seconds: 每轮完成后的间隔秒数（默认 60）
+
+    Returns:
+        扫描统计字典。
+    """
+    rounds = max(1, min(5, int(rounds)))
+    interval_seconds = max(0, min(600, int(interval_seconds)))
+    if not bool(ctx.config.get("steampy.enabled", True)):
+        job.log("SteamPY 已关闭，未启动实时扫描；请先在设置中开启。", "warn")
+        return {"enabled": False, "rounds_done": 0, "rounds": rounds}
+    appids = sorted({int(item.appid) for item in ctx.repos.wishlist.list_wishlist() if item.appid})
+    if not appids:
+        job.log("愿望单为空，SteamPY 实时扫描无需执行。", "warn")
+        return {"enabled": True, "rounds_done": 0, "rounds": rounds, "appids": 0}
+    job.log(
+        f"启动 SteamPY 实时扫描：共 {len(appids)} 款，最多 {rounds} 轮，"
+        f"每轮间隔 {interval_seconds} 秒；完成后自动停止，如需继续请手动重启。"
+    )
+    round_stats: List[Dict[str, Any]] = []
+    for index in range(1, rounds + 1):
+        job.check_cancel()
+        job.set_progress(int(100 * (index - 1) / rounds), f"第 {index}/{rounds} 轮 SteamPY 实时扫描…")
+
+        def on_py_progress(done: int, total: int, text: str) -> None:
+            job.set_progress(
+                int(100 * (index - 1) / rounds) + int(100 / rounds * done / max(1, total)),
+                f"第 {index}/{rounds} 轮：{done}/{total}",
+            )
+            if done == 1 or done == total or done % 40 == 0:
+                job.log(text)
+
+        report = sync_steampy_prices(
+            ctx,
+            appids,
+            force=True,
+            on_progress=on_py_progress,
+            cancel_check=job.check_cancel,
+        )
+        stat = report.as_dict()
+        round_stats.append(stat)
+        job.log(
+            f"第 {index}/{rounds} 轮完成：找到 {report.found} 款，未录入 {report.not_found} 款，"
+            f"失败 {report.failed} 款" + (f"，缓存命中 {report.from_cache} 款" if report.from_cache else ""),
+            "success" if report.failed == 0 else "warn",
+        )
+        if index < rounds and interval_seconds > 0:
+            job.set_progress(int(100 * index / rounds), f"第 {index}/{rounds} 轮完成，等待 {interval_seconds} 秒…")
+            # 分段等待，保证任务可被实时终止
+            for _ in range(interval_seconds):
+                job.check_cancel()
+                time.sleep(1)
+    job.set_progress(100, "SteamPY 实时扫描完成（已自动停止，可手动重启）")
+    job.log("SteamPY 实时扫描已自动停止；如需继续监控请再次点击“启动实时扫描”。", "success")
+    return {
+        "enabled": True,
+        "rounds": rounds,
+        "rounds_done": len(round_stats),
+        "interval_seconds": interval_seconds,
+        "appids": len(appids),
+        "rounds_stats": round_stats,
+    }

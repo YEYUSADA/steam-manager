@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from steam_manager import __version__
 from steam_manager.auth.session_guard import SESSION_CHECK_KEY, today_iso
@@ -17,6 +18,8 @@ from steam_manager.steampy.client import CDK_DETAIL_URL, HOT_GAME_DETAIL_URL, NO
 from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY
 from steam_manager.storage.db import now_iso
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
+
+logger = logging.getLogger(__name__)
 
 BASE_STORE = "https://store.steampowered.com"
 
@@ -66,18 +69,117 @@ def image_urls(appid: int) -> Dict[str, str]:
 
 # ---------------------------------------------------------------------- SteamPY 价格
 def steampy_config(ctx: AppContext) -> Dict[str, Any]:
-    """SteamPY 模块的生效配置（开关、低价 Key 阈值比例、缓存时长）。"""
+    """SteamPY 模块的生效配置（开关、低价 Key 阈值与参照价、实时扫描参数）。"""
     raw_ratio = ctx.config.get("steampy.low_price_ratio", 0.70)
     try:
         ratio = float(raw_ratio)
     except (TypeError, ValueError):
         ratio = 0.70
     ratio = min(max(ratio, 0.05), 0.99)
+    baseline = str(ctx.config.get("steampy.baseline", "cn") or "cn").lower()
+    if baseline not in ("cn", "lowest"):
+        baseline = "cn"
+    try:
+        cache_hours = max(0.0, float(ctx.config.get("steampy.cache_hours", 0) or 0))
+    except (TypeError, ValueError):
+        cache_hours = 0.0
+    try:
+        live_rounds = min(5, max(1, int(ctx.config.get("steampy.live_rounds", 5) or 5)))
+    except (TypeError, ValueError):
+        live_rounds = 5
+    try:
+        live_interval = min(600, max(1, int(ctx.config.get("steampy.live_interval_seconds", 60) or 60)))
+    except (TypeError, ValueError):
+        live_interval = 60
     return {
         "enabled": bool(ctx.config.get("steampy.enabled", True)),
         "low_price_ratio": round(ratio, 4),
-        "cache_hours": float(ctx.config.get("steampy.cache_hours", 24) or 24),
+        "threshold_pct": int(round(ratio * 100)),
+        "baseline": baseline,
+        "baseline_text": "国区实际价格" if baseline == "cn" else "所有地区账户最低价",
+        "cache_hours": cache_hours,
+        "live_rounds": live_rounds,
+        "live_interval_seconds": live_interval,
     }
+
+
+def steampy_reference_price(
+    ctx: AppContext,
+    offers: Sequence[Any],
+    account_countries: Dict[int, Optional[str]],
+    fallback_min: Optional[float],
+) -> Tuple[Optional[float], str, str]:
+    """计算 SteamPY 低价 Key 的参照价（基准货币口径）。
+
+    Args:
+        ctx: 应用上下文
+        offers: 当前游戏的各账号报价（``AccountOffer`` 序列）
+        account_countries: ``{account_id: country_code}`` 映射
+        fallback_min: 所有地区账户最低价（基准货币口径）
+
+    Returns:
+        ``(参照价, 实际基准类型, 说明)``；国区无报价时自动回退到所有地区最低价。
+    """
+    cfg = steampy_config(ctx)
+    if cfg["baseline"] == "cn":
+        cn_prices = [
+            float(o.price_cny)
+            for o in offers
+            if o.usable
+            and o.price_cny is not None
+            and (
+                str(account_countries.get(o.account_id) or "").lower() == "cn"
+                or str(getattr(o, "currency", "") or "").upper() == "CNY"
+            )
+        ]
+        if cn_prices:
+            return min(cn_prices), "cn", "国区实际价格"
+        return fallback_min, "lowest", "无国区报价，已回退所有地区账户最低价"
+    return fallback_min, "lowest", "所有地区账户最低价"
+
+
+def query_steampy_for_app(
+    ctx: AppContext,
+    appid: int,
+    *,
+    throttle_seconds: float = 0.0,
+    now: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """实时查询单个 AppID 的 SteamPY 价格（用于商店侧栏与单款游戏按钮）。
+
+    Args:
+        ctx: 应用上下文
+        appid: 游戏 AppID
+        throttle_seconds: >0 时在该秒数内复用已有结果，避免商店页反复加载时重复请求
+        now: 当前时间（测试注入）
+
+    Returns:
+        最新缓存行；SteamPY 关闭或查询失败时返回当前缓存行 / None。
+    """
+    if not steampy_config(ctx)["enabled"]:
+        return None
+    current = now or datetime.now()
+    row = ctx.repos.steampy.get(int(appid))
+    if throttle_seconds > 0 and row is not None and _is_recent(row.get("fetched_at"), seconds=throttle_seconds, now=current):
+        return row
+    try:
+        from steam_manager.steampy.service import sync_steampy_prices
+
+        sync_steampy_prices(ctx, [int(appid)], force=True, now=current)
+    except Exception as exc:  # noqa: BLE001 - 第三方价格失败不影响主流程
+        logger.debug("实时查询 AppID %s 的 SteamPY 价格失败：%s", appid, exc)
+    return ctx.repos.steampy.get(int(appid))
+
+
+def _is_recent(stamp: Any, *, seconds: float, now: datetime) -> bool:
+    """时间戳是否在最近 N 秒内。"""
+    if not stamp:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return False
+    return (now - parsed).total_seconds() < seconds
 
 
 def cny_per_base(ctx: AppContext) -> Optional[float]:
@@ -103,8 +205,11 @@ def _steampy_payload(
     min_price: Optional[float],
     cny_rate: Optional[float],
     ratio: float,
+    reference_price: Optional[float] = None,
+    reference_baseline: str = "lowest",
+    reference_note: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """把 SteamPY 缓存行整理为愿望单卡片使用的结构（含与当前最低价的比较）。"""
+    """把 SteamPY 缓存行整理为愿望单卡片使用的结构（含与参照价的比较）。"""
     if not row:
         return None
     found = bool(row.get("found"))
@@ -123,7 +228,8 @@ def _steampy_payload(
     key_base = _base(key_cny)
     dai_base = _base(dai_cny)
     market_base = _base(market_cny)
-    current = float(min_price) if min_price is not None else None
+    ref = reference_price if reference_price is not None else min_price
+    current = float(ref) if ref is not None else None
     has_cdk = key_base is not None
     # 低于现价：CDK 价或代购价任一低于当前 Steam 最低价即高亮；低价 Key 仅按真实 CDK 价判定
     cheaper_candidates = [(v, "CDK") for v in (key_base,) if v is not None] + [
@@ -157,6 +263,9 @@ def _steampy_payload(
         "cheapest_source": cheapest_source,
         "is_cheaper": is_cheaper,
         "is_low_key": is_low_key,
+        "reference_price": round(current, 2) if current is not None else None,
+        "reference_baseline": reference_baseline,
+        "reference_note": reference_note,
         "discount_pct": discount_pct,
         "ratio": ratio,
         "threshold_pct": int(round(ratio * 100)),
@@ -224,6 +333,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
     py_cfg = steampy_config(ctx)
     py_enabled = bool(py_cfg["enabled"])
     py_ratio = float(py_cfg["low_price_ratio"])
+    py_countries = {a.id: a.country_code for a in accounts}
     py_rows = ctx.repos.steampy.all() if py_enabled else {}
     py_cny_rate = cny_per_base(ctx) if py_enabled else None
     py_last = ctx.repos.settings.get_json(STEAMPY_LAST_SYNC_KEY) if py_enabled else None
@@ -286,8 +396,19 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
         ]
         add_count += sum(1 for a in actions if a["action"] == ACTION_ADD)
         remove_count += sum(1 for a in actions if a["action"] == ACTION_REMOVE)
+        py_ref, py_ref_baseline, py_ref_note = steampy_reference_price(
+            ctx, report.offers, py_countries, min_price
+        )
         py_payload = (
-            _steampy_payload(py_rows.get(appid), min_price=min_price, cny_rate=py_cny_rate, ratio=py_ratio)
+            _steampy_payload(
+                py_rows.get(appid),
+                min_price=min_price,
+                reference_price=py_ref,
+                reference_baseline=py_ref_baseline,
+                reference_note=py_ref_note,
+                cny_rate=py_cny_rate,
+                ratio=py_ratio,
+            )
             if py_enabled
             else None
         )
@@ -358,9 +479,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
         },
         "last_scanned": last_scanned,
         "steampy": {
-            "enabled": py_enabled,
-            "low_price_ratio": py_ratio,
-            "threshold_pct": int(round(py_ratio * 100)),
+            **py_cfg,
             "found": py_found,
             "cheaper": py_cheaper,
             "low_key": py_low_key,
@@ -924,6 +1043,25 @@ def build_store_compare(
     quoted_ids = {o.account_id for o in offers_raw}
     missing_accounts = [accounts_meta[a.id] for a in accounts if a.id not in quoted_ids]
     quoted_at = max((q.quoted_at for q in quotes_all), default="")
+    py_cfg = steampy_config(ctx)
+    py_payload = None
+    if py_cfg["enabled"]:
+        # 进入游戏页（auto）30 秒内复用最近一次实时结果，显式刷新（refresh）则必定重新请求
+        py_row = query_steampy_for_app(
+            ctx, appid, throttle_seconds=30.0 if (auto and not refresh) else 0.0
+        )
+        py_ref, py_ref_baseline, py_ref_note = steampy_reference_price(
+            ctx, offers_raw, {a.id: a.country_code for a in accounts}, lowest_price
+        )
+        py_payload = _steampy_payload(
+            py_row,
+            min_price=lowest_price,
+            reference_price=py_ref,
+            reference_baseline=py_ref_baseline,
+            reference_note=py_ref_note,
+            cny_rate=cny_per_base(ctx),
+            ratio=float(py_cfg["low_price_ratio"]),
+        )
     return {
         "appid": appid,
         "name": name or f"App {appid}",
@@ -953,6 +1091,8 @@ def build_store_compare(
         "refreshed": bool(refresh),
         "auto": bool(auto),
         "errors": errors,
+        "steampy": py_payload,
+        "steampy_config": py_cfg,
     }
 
 

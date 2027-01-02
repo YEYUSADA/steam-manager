@@ -65,15 +65,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "web_api_key": "",
         "language": "schinese",
     },
-    # SteamPY（steampy.com）第三方价格：愿望单同步比价时拉取 CDK 最低价 / 代购价 / 市场价（人民币）
+    # SteamPY（steampy.com）第三方价格：实时拉取 CDK 最低价 / 代购价 / 余额购价（人民币）
     "steampy": {
         "enabled": True,
         "low_price_ratio": 0.70,
-        "cache_hours": 24,
+        # 低价 Key 参照价：cn=国区实际价格（默认）；lowest=所有地区账户最低价
+        "baseline": "cn",
+        # 0 表示实时查询，不使用价格缓存（仅缓存 Steam 购买选项列表）
+        "cache_hours": 0,
         "sub_cache_days": 30,
         "delay_seconds": 0.25,
-        # 并发查询线程数（首次同步对每个 AppID 各 1 次 Steam appdetails + 1 次 SteamPY）
+        # 并发查询线程数（首次同步对每个 AppID 各 1 次 Steam 商店页 + 多次 SteamPY）
         "max_workers": 4,
+        # 开启开关后自动连续实时扫描的轮数与间隔（完成后自动停止，需手动重启）
+        "live_rounds": 5,
+        "live_interval_seconds": 60,
     },
 }
 

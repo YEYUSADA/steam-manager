@@ -61,6 +61,7 @@ from steam_manager.gui.jobs import (
     job_launch,
     job_library_scan,
     job_rates_refresh,
+    job_steampy_live,
     job_wishlist_add,
     job_wishlist_remove,
     job_wishlist_sync,
@@ -711,6 +712,12 @@ def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[st
             raise ValueError("SteamPY 低价 Key 阈值需在 5% ~ 99% 之间（默认 70%）")
         cfg.set("steampy.low_price_ratio", round(ratio, 4), save=False)
         changed.append("steampy.low_price_ratio")
+    if "steampy_baseline" in body:
+        baseline = str(body.get("steampy_baseline") or "").strip().lower()
+        if baseline not in ("cn", "lowest"):
+            raise ValueError("SteamPY 低价 Key 参照价只能选择「国区实际价格(cn)」或「所有地区账户最低价(lowest)」")
+        cfg.set("steampy.baseline", baseline, save=False)
+        changed.append("steampy.baseline")
     if "steampy_cache_hours" in body:
         try:
             hours = float(body.get("steampy_cache_hours"))
@@ -1041,11 +1048,54 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True, "label": label, "enabled": enabled})
                 return
             if path == "/api/config":
+                old_enabled = bool(Config(self.server.config_path).get("steampy.enabled", True))
                 result = _update_config(self.server.config_path, body)
                 logger.info("操作日志：保存配置 %s", result["saved"])
                 with _quiet_context(self.server.config_path) as ctx:
                     result["config"] = gui_data.build_config(ctx)
+                new_enabled = bool(result["config"]["steampy"]["enabled"])
+                # 开启 SteamPY 开关时自动启动最多 5 轮、每轮间隔 1 分钟的实时扫描；完成后自动停止
+                if new_enabled and not old_enabled:
+                    cfg = result["config"]["steampy"]
+                    try:
+                        live_job = self.server.jobs.submit(
+                            "steampy-live",
+                            f"SteamPY 实时扫描（最多 {cfg['live_rounds']} 轮 · 每轮间隔 {cfg['live_interval_seconds']} 秒）",
+                            lambda ctx, job: job_steampy_live(
+                                ctx, job, rounds=cfg["live_rounds"], interval_seconds=cfg["live_interval_seconds"]
+                            ),
+                        )
+                        result["live_job"] = live_job
+                        logger.info("操作日志：开启 SteamPY 后自动启动实时扫描（ID=%s）", live_job["id"])
+                    except JobBusyError as exc:
+                        result["live_job_error"] = "当前已有任务运行，实时扫描未自动启动，请稍后点“启动实时扫描”。"
+                        logger.warning("自动启动 SteamPY 实时扫描被拒绝：%s", exc)
                 self._send_json(result)
+                return
+            if path == "/api/steampy/query":
+                appid = _require_int(body.get("appid"), "appid")
+                with _quiet_context(self.server.config_path) as ctx:
+                    cfg = gui_data.steampy_config(ctx)
+                    if not cfg["enabled"]:
+                        self._error_json(400, "SteamPY 已关闭，请先在设置中开启")
+                        return
+                    row = gui_data.query_steampy_for_app(ctx, appid, throttle_seconds=0.0)
+                    cny_rate = gui_data.cny_per_base(ctx)
+                    raw_ref = body.get("reference_price")
+                    try:
+                        ref_price = float(raw_ref) if raw_ref is not None and raw_ref != "" else None
+                    except (TypeError, ValueError):
+                        ref_price = None
+                    payload = gui_data._steampy_payload(
+                        row,
+                        min_price=ref_price,
+                        reference_price=ref_price,
+                        reference_baseline=cfg["baseline"],
+                        reference_note=cfg["baseline_text"],
+                        cny_rate=cny_rate,
+                        ratio=float(cfg["low_price_ratio"]),
+                    )
+                self._send_json({"appid": appid, "steampy": payload, "config": cfg})
                 return
             if path == "/api/store/compare":
                 appid = _require_int(body.get("appid"), "appid")
@@ -1173,6 +1223,19 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/jobs/rates-refresh":
                 self._submit("rates-refresh", "刷新汇率并重算报价", job_rates_refresh)
+                return
+            if path == "/api/jobs/steampy-live":
+                with _quiet_context(self.server.config_path) as ctx:
+                    cfg = gui_data.steampy_config(ctx)
+                if not cfg["enabled"]:
+                    raise ValueError("SteamPY 已关闭，请先在设置中开启后再启动实时扫描")
+                rounds = min(5, max(1, int(body.get("rounds") or cfg["live_rounds"])))
+                interval = min(600, max(0, int(body.get("interval_seconds") or cfg["live_interval_seconds"])))
+                self._submit(
+                    "steampy-live",
+                    f"SteamPY 实时扫描（最多 {rounds} 轮 · 每轮间隔 {interval} 秒）",
+                    lambda ctx, job: job_steampy_live(ctx, job, rounds=rounds, interval_seconds=interval),
+                )
                 return
             if path == "/api/jobs/launch":
                 appid = _require_int(body.get("appid"), "appid")

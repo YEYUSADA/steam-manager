@@ -29,12 +29,18 @@ def _offline_app_meta(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _offline_steampy(monkeypatch: pytest.MonkeyPatch) -> None:
     """愿望单同步任务里的 SteamPY 价格同步默认替换为离线桩（真实逻辑在 test_steampy.py 单测）。"""
+    from steam_manager.gui import data as gui_data
     from steam_manager.gui import jobs as gui_jobs
 
+    def stub(ctx, appids, **kw):
+        return SteampySyncReport(enabled=True, total=len(list(appids)))
+
+    monkeypatch.setattr(gui_jobs, "sync_steampy_prices", stub)
+    # 商店侧栏 / 单款实时查询也需要离线，避免测试触发真实 steampy.com 请求
     monkeypatch.setattr(
-        gui_jobs,
-        "sync_steampy_prices",
-        lambda ctx, appids, **kw: SteampySyncReport(enabled=True, total=len(list(appids))),
+        gui_data,
+        "query_steampy_for_app",
+        lambda ctx, appid, **kw: ctx.repos.steampy.get(int(appid)),
     )
 
 
