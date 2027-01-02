@@ -101,6 +101,8 @@ class SteamWebLogin:
         self.platform_type = platform_type
         self.website_id = website_id
         self.last_steam_id: Optional[str] = None
+        # 社区域（steamcommunity.com）会话落地失败原因（非致命：只影响 Web API Key 读取）
+        self.last_community_error: Optional[str] = None
 
     # ------------------------------------------------------------------ 内部请求
     def _post_json(
@@ -168,6 +170,8 @@ class SteamWebLogin:
         """
         multipart = {key: (None, value) for key, value in fields.items() if value != ""}
         last_error: Optional[str] = None
+        parsed = httpx.URL(url)
+        label = f"{parsed.host}{parsed.path}"  # 例如 store.steampowered.com/login/settoken
         for attempt in range(max(1, attempts)):
             try:
                 response = self.http.post(
@@ -177,10 +181,10 @@ class SteamWebLogin:
                     follow_redirects=False,
                 )
             except httpx.HTTPError as exc:
-                last_error = f"商店会话落地失败：{type(exc).__name__}"
+                last_error = f"会话落地失败（{label}）：{type(exc).__name__}"
             else:
                 if response.status_code >= 400:
-                    last_error = f"商店会话落地失败：settoken 返回 HTTP {response.status_code}"
+                    last_error = f"会话落地失败（{label}）：settoken 返回 HTTP {response.status_code}"
                 else:
                     result: Any = None
                     if response.content:
@@ -191,12 +195,12 @@ class SteamWebLogin:
                         except ValueError:
                             pass
                     if result not in (None, 1, "1", True):
-                        last_error = f"商店会话落地失败：settoken result={result}"
+                        last_error = f"会话落地失败（{label}）：settoken result={result}"
                     else:
                         return response
             if attempt + 1 < max(1, attempts):
                 time.sleep(0.5 * (attempt + 1))
-        raise WebLoginError(last_error or "商店会话落地失败")
+        raise WebLoginError(last_error or f"会话落地失败（{label}）")
 
     # ------------------------------------------------------------------ 协议步骤
     def begin_qr(self) -> QrChallenge:
@@ -282,6 +286,7 @@ class SteamWebLogin:
             WebLoginError: 换取失败或未获得有效的登录态 Cookie。
         """
         sid = session_id or secrets.token_hex(12)
+        self.last_community_error = None
         # sessionid 既是 finalizelogin 的表单参数，也是后续写操作的 CSRF 参数
         self.http.cookies.set("sessionid", sid, domain="store.steampowered.com", path="/")
         self.http.cookies.set("sessionid", sid, domain="login.steampowered.com", path="/")
@@ -326,7 +331,16 @@ class SteamWebLogin:
             transfer_steam_id = steam_id or fields.get("steamid") or fields.get("steamID") or ""
             if transfer_steam_id:
                 fields["steamID"] = transfer_steam_id
-            response = self._post_transfer(url, fields, origin=origin)
+            try:
+                response = self._post_transfer(url, fields, origin=origin)
+            except WebLoginError as exc:
+                if origin == "https://steamcommunity.com":
+                    # 社区域在部分网络 / 游戏加速器（UU、雷神等）下不可达：只影响 Web API Key 读取，
+                    # 商店域已落地成功时不能让整个登录判为失败
+                    self.last_community_error = str(exc)
+                    logger.warning("社区域会话落地失败（不影响商店登录与愿望单）：%s", exc)
+                    continue
+                raise
             logger.debug(
                 "settoken 返回 %s（Set-Cookie: %s，Location: %s）",
                 response.status_code,

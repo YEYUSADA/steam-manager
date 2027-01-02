@@ -194,7 +194,7 @@ def test_static_pages_and_health(server):
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.7.7"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.7.8"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 
@@ -904,6 +904,76 @@ def test_qr_login_only_scans_and_auto_identifies_account(server, monkeypatch):
     assert job["status"] == "success" and job["progress"] == 100
     assert "请牢记该账号的登录名与密码" in job["result"]["message"]
     assert any("二维码" in line["text"] for line in job["lines"])
+
+
+def test_qr_login_succeeds_when_community_unreachable(server, monkeypatch):
+    """加速器网络（steamcommunity.com 超时）下，扫码登录仍应识别账号并保存商店 Cookie。"""
+    import httpx
+
+    import steam_manager.gui.server as gui_server_mod
+    from steam_manager.gui.server import _quiet_context
+
+    new_sid = "76561198000000077"
+    calls = {"community": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if "BeginAuthSessionViaQR" in url.path:
+            return httpx.Response(200, json={"response": {
+                "client_id": "cid", "request_id": "rid",
+                "challenge_url": "https://s.team/q/77", "interval": 1,
+            }})
+        if "PollAuthSessionStatus" in url.path:
+            return httpx.Response(200, json={"response": {
+                "access_token": "a.b.c", "refresh_token": "r.b.c", "account_name": "qr_new_user",
+            }})
+        if url.path == "/jwt/finalizelogin":
+            return httpx.Response(200, json={"steamID": new_sid, "transfer_info": [
+                {"url": "https://store.steampowered.com/login/settoken", "params": {"nonce": "n1", "auth": "a1"}},
+                {"url": "https://steamcommunity.com/login/settoken", "params": {"nonce": "n2", "auth": "a2"}},
+            ]})
+        if url.host == "store.steampowered.com" and url.path == "/login/settoken":
+            return httpx.Response(302, headers=[
+                ("location", "https://store.steampowered.com/"),
+                ("set-cookie", f"steamLoginSecure={new_sid}%7C%7Ctok; Domain=.store.steampowered.com; Path=/"),
+            ])
+        if url.host == "steamcommunity.com":
+            calls["community"] += 1
+            raise httpx.ConnectTimeout("community blocked", request=request)
+        if url.host == "store.steampowered.com" and url.path.startswith("/api/getfundwalletinfo"):
+            return httpx.Response(200, json={
+                "success": 1, "currency": "CNY", "country_code": "CN",
+                "user_wallet": {"amount": "0", "currency": "CNY"},
+            })
+        raise AssertionError(f"unexpected request: {url}")
+
+    monkeypatch.setattr(
+        gui_server_mod,
+        "build_login_http_client",
+        lambda proxy=None, timeout=20.0: httpx.Client(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        ),
+    )
+    monkeypatch.setattr("steam_manager.auth.web_login.time.sleep", lambda _s: None)
+
+    status, st = http_json(server, "/api/login/start", method="POST", body={})
+    assert status == 200 and st["active"] is True
+    deadline = time.time() + 10
+    cur = st
+    while time.time() < deadline:
+        _, cur = http_json(server, "/api/login/status")
+        if not cur["active"]:
+            break
+        time.sleep(0.05)
+    assert cur["error"] is None and cur["saved"] == ["qr_new_user"], cur
+    assert cur["result"]["steam_id64"] == new_sid and cur["result"]["has_cookie"] is True
+    assert cur["result"]["wallet_country"] == "CN" and cur["result"]["wallet_currency"] == "CNY"
+    # 社区域重试 3 次后放弃，但不影响商店登录
+    assert calls["community"] == 3
+    with _quiet_context(server.config_path) as ctx:
+        acc = ctx.repos.accounts.get_by_label("qr_new_user")
+        assert acc is not None and acc.steam_id64 == new_sid
+        assert ctx.secrets.get(acc.id).cookies["steamLoginSecure"].startswith(new_sid)
 
 
 def test_qr_login_job_can_be_cancelled_from_queue(server, monkeypatch):

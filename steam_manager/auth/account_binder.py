@@ -196,10 +196,16 @@ class AccountBinder:
                         except Exception as exc:  # noqa: BLE001 - 注册失败不阻断登录绑定
                             warnings.append(f"自动创建 Web API Key 失败：{exc}")
                     if not api_key:
-                        warnings.append(
-                            "未获取到 Web API Key（若需扫描直接拥有的游戏，请在 Steam 社区 /dev/apikey 手动注册，"
-                            "或勾选“允许自动创建”后重试）"
-                        )
+                        if not community_cookies:
+                            warnings.append(
+                                "未能读取 Web API Key：未建立 Steam 社区会话（当前网络可能无法访问 steamcommunity.com，"
+                                "或使用了游戏加速器）；不影响商店登录、愿望单与比价，需要时可稍后在社区 /dev/apikey 注册后点“自动绑定”补全"
+                            )
+                        else:
+                            warnings.append(
+                                "未获取到 Web API Key（若需扫描直接拥有的游戏，请在 Steam 社区 /dev/apikey 手动注册，"
+                                "或勾选“允许自动创建”后重试）"
+                            )
 
         # 合并写回：只覆盖本次真正拿到的值，避免把已配置字段清空
         display_name = client_name or (account_name_hint or "").strip() or account.account_name

@@ -748,3 +748,53 @@ def test_qr_login_retries_transient_network_error(rsa_keys, monkeypatch):
     assert "api.steampowered.com" in str(err.value) and "系统代理" in str(err.value)
 
 
+def test_password_login_succeeds_when_community_unreachable(rsa_keys, monkeypatch):
+    """社区域（steamcommunity.com）超时的网络/加速器环境：密码登录仍应成功保存商店 Cookie。"""
+    _private, mod, exp = rsa_keys
+    monkeypatch.setattr("steam_manager.auth.password_login.time.sleep", lambda _s: None)
+    monkeypatch.setattr("steam_manager.auth.web_login.time.sleep", lambda _s: None)
+    seen_hosts: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = request.url
+        seen_hosts.append(url.host)
+        if url.path.endswith("/GetPasswordRSAPublicKey/v1/"):
+            return _rsa_response(mod, exp)
+        if url.path.endswith("/BeginAuthSessionViaCredentials/v1/"):
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "client_id": "cid",
+                        "request_id": "rid",
+                        "steamid": SID,
+                        "interval": 5,
+                        "allowed_confirmations": [{"confirmation_type": 3, "associated_message": ""}],
+                    }
+                },
+            )
+        if url.path.endswith("/UpdateAuthSessionWithSteamGuardCode/v1/"):
+            return httpx.Response(200, json={})
+        if url.path.endswith("/PollAuthSessionStatus/v1/"):
+            return httpx.Response(
+                200,
+                json={"response": {"access_token": "a.b.c", "refresh_token": "r.b.c", "account_name": "alice"}},
+            )
+        if url.path == "/jwt/finalizelogin":
+            return _finalize_response()
+        if url.host == "store.steampowered.com" and url.path == "/login/settoken":
+            return _set_token_response("store.steampowered.com")
+        if url.host == "steamcommunity.com":
+            raise httpx.ConnectTimeout("community blocked", request=request)
+        raise AssertionError(f"unexpected request: {url}")
+
+    login = SteamPasswordLogin(_make_client(handler))
+    result = login.login("alice", "pw", shared_secret="AAAAAAAAAAAAAAAAAAAAAAAAAAA=", timeout=5.0)
+    assert result.cookies.get("steamLoginSecure")
+    assert result.cookies["steamLoginSecure"].startswith(f"{SID}%7C%7C")
+    assert result.community_cookies == {}
+    assert login._web.last_community_error and "steamcommunity.com" in login._web.last_community_error
+    # 没有社区域登录态时直接跳过 Web API Key 读取（不再请求社区，也不会白等超时）
+    before = len(seen_hosts)
+    assert login.fetch_web_api_key(result.community_cookies) is None
+    assert len(seen_hosts) == before

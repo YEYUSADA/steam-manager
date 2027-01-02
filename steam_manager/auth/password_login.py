@@ -518,8 +518,15 @@ class SteamPasswordLogin:
         return None
 
     def fetch_web_api_key(self, community_cookies: Optional[Dict[str, str]] = None) -> Optional[str]:
-        """读取已注册的 Web API Key；未注册或社区未登录时返回 None。"""
+        """读取已注册的 Web API Key；未注册、社区不可达或社区未登录时返回 None。
+
+        没有任何社区域登录态（如加速器网络访问不了 steamcommunity.com）时直接返回，
+        不再请求社区接口——避免白白等待一次 20 秒超时。
+        """
         cookies = community_cookies or self._web.collect_domain_cookies("steamcommunity.com")
+        if not cookies.get("steamLoginSecure"):
+            logger.info("未获取到社区域登录态（steamcommunity.com 不可达或未登录），跳过 Web API Key 读取")
+            return None
         try:
             response = self.http.get(
                 COMMUNITY_API_KEY_URL,

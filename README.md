@@ -2,7 +2,7 @@
 
 一个 Windows 本地 Steam 多账号控制台：**多地区愿望单比价与自动调度**、**多账号游戏库与家庭共享管理**、**账号切换与一键启动**，内置真实 Steam 商店页面与本地可视化界面。
 
-- 便携版（推荐）：下载 `steam-manager-v0.7.7-win64.zip`，解压后双击 `开始使用.cmd`，无需安装 Python。
+- 便携版（推荐）：下载 `steam-manager-v0.7.8-win64.zip`，解压后双击 `开始使用.cmd`，无需安装 Python。
 - 所有 Steam 账号凭据仅使用 Fernet 加密保存在本机 `%USERPROFILE%\.steam-manager\`，不会上传到任何服务器。
 - 仅支持 Windows 10/11；仅供管理你本人拥有的 Steam 账号，请遵守 Steam 服务条款。
 
@@ -27,7 +27,7 @@
 ## 下载与安装（便携版）
 
 1. 打开 GitHub Releases 页面：`https://github.com/YEYUSADA/steam-manager/releases/latest`
-2. 下载 **`steam-manager-v0.7.7-win64.zip`**（约 19 MB）。
+2. 下载 **`steam-manager-v0.7.8-win64.zip`**（约 19 MB）。
 3. 解压到任意目录（建议路径中不含过长的中文/空格，例如 `D:\steam游戏管家\`）。
 4. 双击 **`开始使用.cmd`**，程序会启动本地服务并自动打开浏览器界面：`http://127.0.0.1:8765/`。
 5. 保持 cmd 窗口开启；关闭窗口或按 `Ctrl+C` 即可结束服务。日志会同时显示在窗口并写入 `%USERPROFILE%\.steam-manager\logs\gui-YYYY-MM-DD.log`。
@@ -242,11 +242,18 @@ steam_manager/
 └── cli/             # Typer 命令与交互菜单
 ```
 
-测试：307 个用例，覆盖 Steam 协议解析与回退、加密与脱敏、账号切换回滚、愿望单流程、汇率、图片解析、商店网关、任务队列、登录与绑定、代理解析与登录网络容错、数据库并发安全等；在 Python 3.9 下全部通过。
+测试：311 个用例，覆盖 Steam 协议解析与回退、加密与脱敏、账号切换回滚、愿望单流程、汇率、图片解析、商店网关、任务队列、登录与绑定、代理解析与登录网络容错、社区域不可达容错、数据库并发安全等；在 Python 3.9 下全部通过。
 
 ---
 
 ## 版本记录
+
+### v0.7.8
+- **修复扫码/密码登录在游戏加速器（UU、雷神等）下失败**：手机确认后换取 Cookie 时，`steamcommunity.com` 的会话落地会 `ConnectTimeout`，此前它被当作致命错误，把已经成功的商店登录整体判为失败
+- **社区域改为尽力而为**：商店域 `store.steampowered.com/login/settoken` 仍是必需步骤；社区域（只用于自动读取 Web API Key）失败时仅记录警告并继续，不再阻断登录；密码登录与扫码登录同时受益
+- **更清晰的错误定位**：会话落地失败提示写明具体域（如 `会话落地失败（store.steampowered.com/login/settoken）：ConnectTimeout`）
+- **不再空等超时**：未建立社区会话时直接跳过 Web API Key 读取，绑定结果中提示「当前网络可能无法访问 steamcommunity.com，不影响商店登录、愿望单与比价」
+- **测试**：311 个用例在 Python 3.9 下全部通过
 
 ### v0.7.7
 - **修复密码/扫码登录报 `获取 Steam RSA 公钥失败：ReadError`**：登录认证接口 `api.steampowered.com` 在部分网络下需要走代理，而此前程序只认「设置 → HTTP 代理」手填值，不读取 Windows 系统代理（Clash / v2rayN 的「系统代理」模式只写注册表不写环境变量）

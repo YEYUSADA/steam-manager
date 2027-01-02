@@ -130,6 +130,68 @@ def test_finalize_keeps_store_cookies_and_ignores_other_domains():
     assert store_posts[0].method == "POST"
 
 
+def test_finalize_community_settoke_timeout_is_non_fatal(monkeypatch):
+    """社区域 settoken 超时（加速器/网络屏蔽 steamcommunity.com）不应让商店登录失败。"""
+    monkeypatch.setattr("steam_manager.auth.web_login.time.sleep", lambda _s: None)
+    attempts = {"community": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "login.steampowered.com":
+            return httpx.Response(
+                200,
+                json={
+                    "steamID": "76561198000000001",
+                    "transfer_info": [
+                        {"url": "https://store.steampowered.com/login/settoken", "params": {"nonce": "n1", "auth": "a1"}},
+                        {"url": "https://steamcommunity.com/login/settoken", "params": {"nonce": "n2", "auth": "a2"}},
+                    ],
+                },
+            )
+        if request.url.host == "store.steampowered.com" and request.url.path == "/login/settoken":
+            return httpx.Response(
+                302,
+                headers=[
+                    ("location", "https://store.steampowered.com/"),
+                    ("set-cookie", "steamLoginSecure=765%7C%7Ctoken; Domain=.store.steampowered.com; Path=/"),
+                ],
+            )
+        if request.url.host == "steamcommunity.com" and request.url.path == "/login/settoken":
+            attempts["community"] += 1
+            raise httpx.ConnectTimeout("community unreachable", request=request)
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    login = make_login(handler)
+    cookies = login.finalize_web_session(AuthTokens("a", "r"), include_community=True, session_id="b" * 24)
+    assert cookies["steamLoginSecure"].startswith("765%7C%7C")
+    # 社区域重试 3 次后放弃，但整体登录成功并记录原因（含主机名，便于排查）
+    assert attempts["community"] == 3
+    assert login.last_community_error and "steamcommunity.com/login/settoken" in login.last_community_error
+    assert login.last_community_error and "ConnectTimeout" in login.last_community_error
+    assert login.collect_domain_cookies("steamcommunity.com").get("steamLoginSecure") is None
+
+
+def test_finalize_store_settoke_failure_still_fatal_and_names_host(monkeypatch):
+    """商店域 settoken 失败仍是致命错误，报错里写明是哪个域（store.steampowered.com）。"""
+    monkeypatch.setattr("steam_manager.auth.web_login.time.sleep", lambda _s: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "login.steampowered.com":
+            return httpx.Response(
+                200,
+                json={
+                    "transfer_info": [
+                        {"url": "https://store.steampowered.com/login/settoken", "params": {"nonce": "n1"}},
+                    ]
+                },
+            )
+        raise httpx.ConnectTimeout("store unreachable", request=request)
+
+    with pytest.raises(WebLoginError) as err:
+        make_login(handler).finalize_web_session(AuthTokens("a", "r"), include_community=True)
+    msg = str(err.value)
+    assert "store.steampowered.com/login/settoken" in msg and "ConnectTimeout" in msg
+
+
 def test_collect_store_cookies_accepts_parent_domain_and_prefers_specific_host():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200)
