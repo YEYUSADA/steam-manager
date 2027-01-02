@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rich.console import Console
 
@@ -33,6 +33,7 @@ JobRunner = Callable[[AppContext, "Job"], Optional[Dict[str, Any]]]
 
 # 上次比价预演计划的 settings 键与有效期：1 小时内执行增删可直接复用，无需重新扫描
 LAST_PLAN_KEY = "wishlist_last_plan"
+LAST_FAILED_KEY = "wishlist_failed_actions"
 PLAN_FRESH_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
@@ -342,12 +343,17 @@ def job_wishlist_sync(
     dry_run: bool,
     force_rates: bool = False,
     use_cached_plan: bool = True,
+    retry_failed: bool = True,
 ) -> Dict[str, Any]:
     """愿望单扫描 + 比价 + 计划（dry_run）或真正执行增删。
 
     执行增删时若 1 小时内已成功执行过扫描比价（DRY-RUN），直接复用上次预演计划，
     跳过约 1–2 分钟的重新扫描；传 ``use_cached_plan=False`` 可强制重新扫描。
     """
+    if not dry_run and retry_failed:
+        pending_failed = _load_failed_actions(ctx)
+        if pending_failed is not None:
+            return _execute_failed_actions(ctx, job, pending_failed)
     if not dry_run and use_cached_plan:
         cached = _load_fresh_plan(ctx, job)
         if cached is not None:
@@ -441,6 +447,11 @@ def job_wishlist_sync(
 
     execution = outcome.execution
     planned = execution.planned if execution else []
+    if not dry_run and execution is not None:
+        if execution.failed:
+            _save_failed_actions(ctx, execution.failed)
+        else:
+            _clear_failed_actions(ctx)
     job.set_progress(96, "等待执行增删" if not dry_run else "即将完成")
     if not planned:
         job.log("无需执行任何增删操作：当前愿望单已满足比价规则，或没有可用报价。", "success")
@@ -464,6 +475,7 @@ def job_wishlist_sync(
             job.log(f"计划：{mark} [{action.account_label}] {action.game_name or 'App ' + str(action.appid)}（报价 {price}）")
         job.log(f"DRY-RUN 共计划 {len(planned)} 条操作（未修改 Steam）；可点“执行增删”应用到 Steam。", "success")
         _save_plan(ctx, planned, add_planned, remove_planned)
+        _clear_failed_actions(ctx)
         return {
             "dry_run": True,
             "scanned": summary.scanned,
@@ -553,9 +565,19 @@ def _execute_cached_plan(
     def exec_progress(done: int, total: int, message: str) -> None:
         job.set_progress(80 + int(18 * done / max(1, total)), message)
 
-    execution = service.executor.execute(
-        actions, dry_run=False, cancel_check=job.check_cancel, on_progress=exec_progress
-    )
+    try:
+        execution = service.executor.execute(
+            actions, dry_run=False, cancel_check=job.check_cancel, on_progress=exec_progress
+        )
+    except SteamError as exc:
+        report = getattr(exc, "report", None)
+        if report is not None:
+            _save_failed_actions(ctx, report.failed)
+        raise
+    if execution.failed:
+        _save_failed_actions(ctx, execution.failed)
+    else:
+        _clear_failed_actions(ctx)
     for action, reason in execution.failed:
         job.warn(f"失败：[{action.account_label}] {action.action} {action.appid} — {reason}")
     for action in execution.succeeded:
@@ -583,6 +605,129 @@ def _execute_cached_plan(
         raise RuntimeError(
             f"有 {failed} 条操作失败（详见日志；常见原因：商店 Cookie 过期，请到“账号”页重新扫码登录）"
         )
+    return result
+
+
+def _save_failed_actions(ctx: AppContext, failed: List[Tuple[PlannedAction, str]]) -> None:
+    """保存失败动作，供二次执行只跑失败部分（不重复执行已成功动作）。"""
+    if not failed:
+        _clear_failed_actions(ctx)
+        return
+    payload = {
+        "at": now_iso(),
+        "actions": [
+            {
+                "appid": action.appid,
+                "game_name": action.game_name,
+                "account_id": action.account_id,
+                "account_label": action.account_label,
+                "action": action.action,
+                "price_cny": action.price_cny,
+                "reason": action.reason,
+                "last_error": reason,
+            }
+            for action, reason in failed
+        ],
+    }
+    try:
+        ctx.repos.settings.set_json(LAST_FAILED_KEY, payload)
+        logger.info("已记录 %d 条失败动作，二次执行将只重试这些项", len(failed))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("保存失败动作失败：%s", exc)
+
+
+def _clear_failed_actions(ctx: AppContext) -> None:
+    """清空失败动作记录。"""
+    try:
+        ctx.repos.settings.set_json(LAST_FAILED_KEY, {})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _load_failed_actions(ctx: AppContext) -> Optional[List[Dict[str, Any]]]:
+    """读取尚未重试成功的失败动作（最近 24 小时内）。"""
+    saved = ctx.repos.settings.get_json(LAST_FAILED_KEY)
+    if not isinstance(saved, dict) or not saved.get("actions"):
+        return None
+    try:
+        saved_at = datetime.strptime(str(saved.get("at") or ""), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    if (datetime.now() - saved_at).total_seconds() > 86400:
+        return None
+    return list(saved["actions"])
+
+
+def _execute_failed_actions(ctx: AppContext, job: "Job", items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """只执行上次失败的愿望单动作，跳过已成功项，避免重复操作产生错误。"""
+    service = ctx.wishlist_service()
+    actions: List[PlannedAction] = []
+    for item in items:
+        try:
+            actions.append(
+                PlannedAction(
+                    appid=int(item["appid"]),
+                    game_name=item.get("game_name") or None,
+                    account_id=int(item["account_id"]),
+                    account_label=str(item.get("account_label") or ""),
+                    action=str(item.get("action") or ""),
+                    price_cny=item.get("price_cny"),
+                    reason=str(item.get("reason") or ""),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not actions:
+        _clear_failed_actions(ctx)
+        return job_wishlist_sync(ctx, job, dry_run=False, retry_failed=False)
+
+    job.log(
+        f"检测到上次执行有 {len(actions)} 条失败动作，本次<b>只重试失败部分</b>、"
+        "不重复执行已成功的操作（避免重复增删导致报错）。"
+    )
+    job.set_progress(75, f"重试失败的 {len(actions)} 条操作…")
+
+    def exec_progress(done: int, total: int, message: str) -> None:
+        job.set_progress(75 + int(23 * done / max(1, total)), message)
+
+    try:
+        execution = service.executor.execute(
+            actions, dry_run=False, cancel_check=job.check_cancel, on_progress=exec_progress
+        )
+    except SteamError as exc:
+        report = getattr(exc, "report", None)
+        if report is not None:
+            _save_failed_actions(ctx, report.failed)
+        raise
+    if execution.failed:
+        _save_failed_actions(ctx, execution.failed)
+    else:
+        _clear_failed_actions(ctx)
+    for action, reason in execution.failed:
+        job.warn(f"重试失败：[{action.account_label}] {action.action} {action.appid} — {reason}")
+    for action in execution.succeeded:
+        job.log(
+            f"重试成功：[{action.account_label}] {'添加' if action.action == ACTION_ADD else '移除'} "
+            f"{action.game_name or action.appid}",
+            "success",
+        )
+    failed = len(execution.failed)
+    job.log(f"失败项重试结果：成功 {len(execution.succeeded)} 条，仍失败 {failed} 条。")
+    result = {
+        "dry_run": False,
+        "retry_failed_only": True,
+        "from_cached_plan": False,
+        "scanned": [],
+        "skipped": 0,
+        "planned_adds": 0,
+        "planned_removes": 0,
+        "executed_ok": len(execution.succeeded),
+        "executed_failed": failed,
+        "steampy": {"enabled": bool(ctx.config.get("steampy.enabled", True)), "cached": True},
+    }
+    job.result = result
+    if failed:
+        raise RuntimeError(f"仍有 {failed} 条操作失败（详见日志；常见原因：商店 Cookie 过期，请到“账号”页重新登录）")
     return result
 
 

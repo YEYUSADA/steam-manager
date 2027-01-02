@@ -1078,6 +1078,19 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         logger.warning("自动启动 SteamPY 实时扫描被拒绝：%s", exc)
                 self._send_json(result)
                 return
+            if path == "/api/steampy/detect-token":
+                from steam_manager.steampy.browser_token import discover_browser_access_token
+
+                proxy = str(Config(self.server.config_path).get("http.proxy", "") or "").strip() or None
+                token, source = discover_browser_access_token(proxy=proxy, force=True)
+                with _quiet_context(self.server.config_path) as ctx:
+                    ctx.repos.settings.set_json(
+                        "steampy_token_status",
+                        {"ok": bool(token), "source": source, "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                    )
+                    cfg = gui_data.steampy_config(ctx)
+                self._send_json({"ok": bool(token), "source": source, "config": cfg})
+                return
             if path == "/api/steampy/query":
                 appid = _require_int(body.get("appid"), "appid")
                 with _quiet_context(self.server.config_path) as ctx:
@@ -1202,10 +1215,13 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/jobs/wishlist-apply":
-                # 1 小时内扫描过比价则默认直接复用上次预演计划，跳过重新扫描
+                # 上次执行有失败项时优先只重试失败部分；否则 1 小时内扫描过比价直接复用上次预演计划
                 use_cached_plan = body.get("use_cached_plan")
                 if use_cached_plan is None:
                     use_cached_plan = True
+                retry_failed = body.get("retry_failed")
+                if retry_failed is None:
+                    retry_failed = True
                 self._submit(
                     "wishlist-apply",
                     "执行愿望单增删（真正修改 Steam）",
@@ -1215,6 +1231,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         dry_run=False,
                         force_rates=bool(body.get("force_rates")),
                         use_cached_plan=bool(use_cached_plan),
+                        retry_failed=bool(retry_failed),
                     ),
                 )
                 return

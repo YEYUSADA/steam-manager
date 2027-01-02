@@ -323,8 +323,9 @@ def test_build_wishlist_merges_steampy_prices_and_low_key_threshold(tmp_path):
         ctx.close()
     assert data["steampy"]["enabled"] is True
     assert data["steampy"]["threshold_pct"] == 70
-    assert data["steampy"]["found"] == 5
-    assert data["steampy"]["cheaper"] == 3  # 100(CDK), 200(CDK), 500(代购)
+    # 仅统计真实在售 CDK Key：100/200/300 有 CDK；400 为 0.10 占位、500 无 CDK
+    assert data["steampy"]["found"] == 3
+    assert data["steampy"]["cheaper"] == 2  # 100(CDK 60), 200(CDK 80)
     assert data["steampy"]["low_key"] == 1
     assert data["stats"]["steampy_low_key"] == 1
 
@@ -345,8 +346,8 @@ def test_build_wishlist_merges_steampy_prices_and_low_key_threshold(tmp_path):
     assert placeholder["is_low_key"] is False and placeholder["is_cheaper"] is False
 
     dai_only = by_id[500]["steampy"]
-    assert dai_only["has_cdk"] is False and dai_only["is_cheaper"] is True
-    assert dai_only["cheapest_source"] == "代购" and dai_only["is_low_key"] is False
+    assert dai_only["has_cdk"] is False and dai_only["is_cheaper"] is False
+    assert dai_only["key_price"] is None and dai_only["is_low_key"] is False
 
     # 阈值调高到 50% 后，60 元不再算低价 Key
     ctx2 = _wishlist_ctx(tmp_path / "r50", ratio=0.5)
@@ -715,4 +716,67 @@ def test_get_best_price_attaches_quotes_when_token_configured():
 
     no_token = SteamPyClient(client=_client(handler))
     plain = no_token.get_best_price(1, options)
-    assert plain.quotes == () and "accessToken" in plain.quotes_message
+    assert plain.quotes == () and "登录态" in plain.quotes_message
+
+
+# ---------------------------------------------------------------------- v0.7.4：本地令牌 / 在售 CDK 为准
+def test_get_best_price_uses_sale_quotes_over_stale_aggregate(monkeypatch):
+    """在售 CDK 报价列表优先于 getGame 聚合价（实测黑神话聚合 ¥399 滞后、在售 ¥171）。"""
+    from steam_manager.steampy import browser_token
+
+    monkeypatch.setattr(
+        browser_token, "get_access_token", lambda config, **kw: ("tok-local", "本地浏览器")
+    )
+    options = [PurchaseOption("subid", "847489")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "getGame" in str(request.url):
+            # 聚合接口返回过期的 399 元
+            return httpx.Response(200, json=_py_json(key=399.0, market=181.97, dai=176.34, gid="811661096296386560"))
+        return httpx.Response(200, json={"success": True, "result": {"content": [
+            {"id": "s1", "keyPrice": 171.00, "discount": 0.64, "stock": 1, "steamName": "亏****喽"},
+            {"id": "s2", "keyPrice": 171.90, "discount": 0.64, "stock": 1, "steamName": "凉****钞"},
+        ]}})
+
+    client = SteamPyClient(client=_client(handler), access_token="tok-local")
+    best = client.get_best_price(2358720, options)
+    assert best.key_price == 171.00 and best.has_cdk
+    assert [q.price for q in best.quotes] == [171.00, 171.90]
+
+    # 令牌有效但无在售 CDK：不得拿过期的聚合价冒充
+    def empty_sales(request: httpx.Request) -> httpx.Response:
+        if "getGame" in str(request.url):
+            return httpx.Response(200, json=_py_json(key=399.0, market=181.97, dai=176.34, gid="811661096296386560"))
+        return httpx.Response(200, json={"success": True, "result": {"content": []}})
+
+    none = SteamPyClient(client=_client(empty_sales), access_token="tok-local").get_best_price(2358720, options)
+    assert none.key_price is None and none.has_cdk is False and "暂无在售 CDK" in none.quotes_message
+
+
+def test_browser_token_regex_extracts_candidate_without_logging(tmp_path, monkeypatch):
+    """本地浏览器存储中的 accessToken 可被提取，候选令牌经接口校验后返回且不写日志。"""
+    from steam_manager.steampy import browser_token
+
+    fake_store = tmp_path / "Local Storage" / "leveldb"
+    fake_store.mkdir(parents=True)
+    (fake_store / "000001.ldb").write_bytes(
+        b"prefix\x134accessToken\x01\xb7g\tG\xb81cd438e873a94570aa99801f670da83c\x17\x11"
+    )
+    monkeypatch.setattr(browser_token, "_candidate_paths", lambda: [("Edge", fake_store / "000001.ldb")])
+    monkeypatch.setattr(browser_token, "_verify_token", lambda token, **kw: token == "1cd438e873a94570aa99801f670da83c")
+    token, source = browser_token.discover_browser_access_token(force=True)
+    assert token == "1cd438e873a94570aa99801f670da83c" and "自动获取" in source
+
+
+def test_detect_token_endpoint_never_returns_token(gui_server, monkeypatch):
+    """检测接口只返回状态与来源，绝不返回令牌本身。"""
+    from steam_manager.steampy import browser_token
+    from tests.test_gui import http_json
+
+    monkeypatch.setattr(
+        browser_token, "discover_browser_access_token", lambda **kw: ("secret-token-value", "已从本机浏览器自动获取")
+    )
+    status, res = http_json(gui_server, "/api/steampy/detect-token", method="POST", body={})
+    assert status == 200 and res["ok"] is True and "自动获取" in res["source"]
+    assert "secret-token-value" not in str(res)
+    assert res["config"]["token_ok"] is True

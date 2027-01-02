@@ -355,7 +355,9 @@ def test_gui_static_includes_diagnostics_accounts_and_steampy_ui(gui_server):
         "cfgSteampyEnabled",
         "cfgSteampyRatio",
         "cfgSteampyBaseline",
-        "cfgSteampyToken",
+        "cfgSteampyDetect",
+        "/api/steampy/detect-token",
+        "py-token-status",
         "py-quotes",
         "在售 CDK 报价",
         "直接使用上次预演计划",
@@ -508,3 +510,38 @@ def test_job_apply_reuses_plan_scanned_within_one_hour(gui_server, monkeypatch):
     # Fixture 中 main 直接拥有 620 → dry-run 计划为 3 个账号全部移除
     assert finished2["result"]["executed_ok"] == 3
     assert write_calls == [("remove", 620)] * 3
+
+
+def test_job_apply_retries_only_failed_actions(gui_server, monkeypatch):
+    """上次执行存在失败项时，二次执行只重试失败部分，不重复执行已成功动作。"""
+    from steam_manager.gui import jobs as gui_jobs
+
+    # 在数据库中预置一条“上次失败”记录
+    from steam_manager.gui.server import _quiet_context
+    from steam_manager.steam_api.endpoints import StoreSessionApi
+    from tests.test_gui import http_json
+
+    with _quiet_context(gui_server.config_path) as ctx:
+        ctx.repos.settings.set_json(gui_jobs.LAST_FAILED_KEY, {
+            "at": __import__("steam_manager.storage.db", fromlist=["now_iso"]).now_iso(),
+            "actions": [{
+                "appid": 620, "game_name": "Portal 2", "account_id": ctx.repos.accounts.list_all()[0].id,
+                "account_label": "main", "action": "remove", "price_cny": None, "reason": "已拥有",
+                "last_error": "上次网络超时",
+            }],
+        })
+
+    writes = []
+    monkeypatch.setattr(StoreSessionApi, "add_to_wishlist", lambda self, appid: writes.append(("add", appid)))
+    monkeypatch.setattr(StoreSessionApi, "remove_from_wishlist", lambda self, appid: writes.append(("remove", appid)))
+
+    status, job = http_json(gui_server, "/api/jobs/wishlist-apply", method="POST", body={})
+    assert status == 202
+    finished = wait_job(gui_server, job["id"], timeout=40.0)
+    assert finished["status"] == "success", flat_job_text(finished)
+    assert finished["result"]["retry_failed_only"] is True
+    assert finished["result"]["executed_ok"] == 1
+    assert writes == [("remove", 620)]
+    assert any("只重试失败部分" in line["text"] for line in finished["lines"])
+    with _quiet_context(gui_server.config_path) as ctx:
+        assert not ctx.repos.settings.get_json(gui_jobs.LAST_FAILED_KEY)

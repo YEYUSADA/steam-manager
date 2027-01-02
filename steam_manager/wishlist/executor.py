@@ -212,10 +212,13 @@ class WishlistExecutor:
                 future.result()
 
         if expired_labels:
-            raise SteamSessionExpiredError(
+            error = SteamSessionExpiredError(
                 f"账号 [{('、'.join(expired_labels))}] 的商店 Cookie / sessionid 已失效，"
                 "愿望单增删已自动中止该账号；请在账号页重新登录该账号（扫码或账号密码）刷新商店 Cookie，然后重新执行"
             )
+            # 把已成功/失败的明细挂在异常上，便于上层只重试失败项（避免重复执行已成功动作）
+            error.report = report  # type: ignore[attr-defined]
+            raise error
 
         if on_progress:
             on_progress(total, total, f"执行完成（成功 {len(report.succeeded)} / 失败 {len(report.failed)}）")

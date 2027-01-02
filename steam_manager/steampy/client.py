@@ -596,29 +596,30 @@ class SteamPyClient:
         )
         dai_prices = [p.dai_price for _, p in found_items if p.dai_price is not None]
         market_prices = [p.market_price for _, p in found_items if p.market_price is not None]
-        if best_cdk_price.has_cdk:
-            message = ""
-        elif base_price.dai_price is not None:
-            message = "该游戏暂无 CDK 报价（仅显示代购 / 余额购价）"
-        else:
-            message = "该游戏暂无 CDK / 代购报价（仅显示余额购价）"
-        # 在售报价列表需要 SteamPY 登录（accessToken）；未配置/失效时留空并在 quotes_message 说明
+        # 在售 CDK 报价列表（listSale）是 SteamPY 页面真实展示的价格来源，优先于 getGame 的聚合 price：
+        # 后者可能滞后（实测《黑神话：悟空》曾返回 ¥399 而页面实际在售 ¥171），因此有令牌时一律以在售报价为准。
         quotes: Tuple[SteamPyQuote, ...] = ()
         quotes_message = ""
         quotes_game_id = best_cdk_price.game_id if best_cdk_price.has_cdk else base_price.game_id
+        key_price = best_cdk_price.key_price
         if self.access_token:
             if quotes_game_id:
                 quotes = self.list_quotes(quotes_game_id)
-                if not quotes:
-                    quotes_message = "未能获取在售报价（accessToken 可能已失效，或该游戏暂无卖家在售）"
+                if quotes:
+                    key_price = quotes[0].price  # list_quotes 已按价格升序
+                else:
+                    key_price = None  # 令牌有效但无在售 CDK，不能拿过期的聚合价冒充
+                    quotes_message = "SteamPY 当前暂无在售 CDK 报价"
             else:
                 quotes_message = "缺少 SteamPY 游戏 ID，无法查询在售报价"
         else:
-            quotes_message = "未配置 SteamPY accessToken（设置页可填，配置后显示在售报价前 5 名）"
+            quotes_message = "未检测到本机 SteamPY 登录态，无法获取在售 CDK 报价"
+
+        message = "" if key_price is not None else "SteamPY 当前暂无在售 CDK 报价"
         return SteamPyPrice(
             appid=appid,
             sub_id=best_cdk_option.id if best_cdk_price.has_cdk else base_option.id,
-            key_price=best_cdk_price.key_price,
+            key_price=key_price,
             market_price=base_price.market_price or (min(market_prices) if market_prices else None),
             dai_price=base_price.dai_price or (min(dai_prices) if dai_prices else None),
             game_id=quotes_game_id,

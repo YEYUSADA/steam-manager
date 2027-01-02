@@ -480,7 +480,7 @@
   function confirmApplyWishlist() {
     confirmDialog({
       title: '执行愿望单增删（会修改 Steam 愿望单）',
-      message: '若 1 小时内刚完成过「扫描并比价」，将<b>直接使用上次预演计划</b>执行（跳过重新扫描）；否则会先重新扫描，再<b>真正调用 Steam 接口</b>：把目标低价区账号缺少的游戏加进愿望单，把非目标账号里的移出；已直接拥有的游戏会从所有愿望单中移除，未实际拥有的 DLC 会保留。<br>执行前会先检测各账号的可操作性，Cookie 已过期的账号会被跳过并提示重新登录。任务将加入任务队列，可随时查看进度与终止，弹窗可关闭。',
+      message: '若上次执行存在失败项，本次<b>只重试失败部分</b>（不重复执行已成功操作）；否则若 1 小时内刚完成过「扫描并比价」，将<b>直接使用上次预演计划</b>执行；否则会先重新扫描，再<b>真正调用 Steam 接口</b>：把目标低价区账号缺少的游戏加进愿望单，把非目标账号里的移出；已直接拥有的游戏会从所有愿望单中移除，未实际拥有的 DLC 会保留。<br>执行前会先检测各账号的可操作性，Cookie 已过期的账号会被跳过并提示重新登录。任务将加入任务队列，可随时查看进度与终止，弹窗可关闭。',
       confirmText: '确认执行（修改 Steam）', danger: true, requireYes: true
     }).then(function (ok) {
       if (ok) runJob('/api/jobs/wishlist-apply', {}, '执行愿望单增删');
@@ -682,23 +682,17 @@
     if (py.has_cdk && py.key_price !== null && py.key_price !== undefined) {
       parts.push('<span class="py-price">CDK ' + fmtBase(py.key_price) + '</span>');
     } else {
-      parts.push('<span class="py-sub">无 CDK 报价</span>');
-    }
-    if (py.dai_price !== null && py.dai_price !== undefined) {
-      parts.push('<span class="py-sub">代购 ' + fmtBase(py.dai_price) + '</span>');
-    }
-    if (py.key_price === null && py.dai_price === null && py.market_price !== null && py.market_price !== undefined) {
-      parts.push('<span class="py-sub">余额购 ' + fmtBase(py.market_price) + '</span>');
+      parts.push('<span class="py-sub">无在售 CDK</span>');
     }
     if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) {
-      parts.push('<span class="py-off">' + esc(py.cheapest_source || 'SteamPY') + '低于现价 ' + py.discount_pct + '%</span>');
+      parts.push('<span class="py-off">低于参照价 ' + py.discount_pct + '%</span>');
     }
     if (py.is_low_key) {
       parts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ 现价 ' + py.threshold_pct + '%）</span>');
     }
-    var tip = 'SteamPY（steampy.com）价格：遍历 ' + (py.options_count || 1) + ' 个购买选项取最低有效 CDK（0.10 占位值不计）';
-    if (py.key_price_cny !== null && py.key_price_cny !== undefined) tip += '；CDK ¥' + Number(py.key_price_cny).toFixed(2);
-    if (py.message) tip += '；' + py.message;
+    var tip = 'SteamPY 在售 CDK Key 报价（不含代购/市场价）：共检查 ' + (py.options_count || 1) + ' 个购买选项';
+    if (py.quotes_count) tip += '，当前在售 ' + py.quotes_count + ' 条';
+    if (py.key_price_cny !== null && py.key_price_cny !== undefined) tip += '；最低 CDK ¥' + Number(py.key_price_cny).toFixed(2);
     if (py.fetched_at) tip += '；更新于 ' + py.fetched_at;
     return '<div class="' + cls + '" title="' + esc(tip) + '">' + parts.join('') + '</div>';
   }
@@ -900,17 +894,14 @@
     var notes = (game.notes && game.notes.length) ? '<h3 class="section-label">说明</h3><div class="muted small" style="line-height:1.9">' + game.notes.map(function (n) { return '• ' + esc(n); }).join('<br>') + '</div>' : '';
     var py = game.steampy;
     var pyDetail = '';
-    if (py && py.found) {
-      pyDetail = '<h3 class="section-label">SteamPY 价格（第三方 · 人民币）</h3><div class="py-detail' + (py.is_low_key ? ' lowkey' : (py.is_cheaper ? ' cheaper' : '')) + '">' +
-        '<div class="py-detail-grid">' +
-        '<div><span>CDK 最低价</span><b>' + (py.key_price_cny !== null && py.key_price_cny !== undefined ? '¥' + Number(py.key_price_cny).toFixed(2) : '-') + '</b></div>' +
-        '<div><span>代购价</span><b>' + (py.dai_price_cny !== null && py.dai_price_cny !== undefined ? '¥' + Number(py.dai_price_cny).toFixed(2) : '-') + '</b></div>' +
-        '<div><span>市场价</span><b>' + (py.market_price_cny !== null && py.market_price_cny !== undefined ? '¥' + Number(py.market_price_cny).toFixed(2) : '-') + '</b></div>' +
+    if (py && py.has_cdk) {
+      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价（第三方 · 人民币）</h3><div class="py-detail' + (py.is_low_key ? ' lowkey' : (py.is_cheaper ? ' cheaper' : '')) + '">' +
+        '<div class="py-detail-grid" style="grid-template-columns:1fr">' +
+        '<div><span>在售 CDK 最低价</span><b>¥' + Number(py.key_price_cny).toFixed(2) + '</b></div>' +
         '</div>' +
         (py.is_cheaper
-          ? '<div class="py-detail-note">' + esc(py.cheapest_source || 'SteamPY') + '价低于参照价（' + esc(py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price !== null && py.reference_price !== undefined ? py.reference_price : game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 参照价 ' + py.threshold_pct + '%）' : '') + '</div>'
-          : '<div class="py-detail-note muted">' + (py.has_cdk ? 'SteamPY CDK 价不低于参照价（' + esc(py.reference_note || '国区实际价格') + '）' : 'SteamPY 暂无有效 CDK 报价（0.10 为占位值，不计入低价）') + '</div>') +
-        (py.message ? '<div class="py-detail-note muted">' + esc(py.message) + '</div>' : '') +
+          ? '<div class="py-detail-note">低于参照价（' + esc(py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price !== null && py.reference_price !== undefined ? py.reference_price : game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 参照价 ' + py.threshold_pct + '%）' : '') + '</div>'
+          : '<div class="py-detail-note muted">不低于参照价（' + esc(py.reference_note || '国区实际价格') + '）</div>') +
         (py.quotes && py.quotes.length
           ? '<div class="py-quotes"><div class="py-quotes-title">当前在售 CDK 报价（最低前 ' + py.quotes.length + ' 名）</div>' +
             py.quotes.map(function (q, i) {
@@ -920,13 +911,12 @@
                 (q.discount !== null && q.discount !== undefined ? '<span class="q-discount">' + Number(q.discount * 100).toFixed(0) + ' 折</span>' : '') +
                 (q.stock !== null && q.stock !== undefined ? '<span class="q-stock">库存 ' + q.stock + '</span>' : '') + '</div>';
             }).join('') + '</div>'
-          : '<div class="py-detail-note muted">' + esc(py.quotes_message || '暂无在售报价数据') + '</div>') +
+          : '') +
         '<div class="py-detail-links">' + (py.url ? '<a class="btn ghost xs" href="' + esc(py.url) + '" target="_blank" rel="noopener">SteamPY CDK 页面 ↗</a> ' : '') +
-        (py.hot_url ? '<a class="btn ghost xs" href="' + esc(py.hot_url) + '" target="_blank" rel="noopener">SteamPY 代购页面 ↗</a>' : '') +
         '<span class="muted small"> 更新于 ' + esc(py.fetched_at || '-') + '</span></div>' +
         '</div>';
-    } else if (py && py.found === false) {
-      pyDetail = '<h3 class="section-label">SteamPY 价格</h3><div class="muted small">' + esc(py.message || 'SteamPY 暂未录入该游戏') + '</div>';
+    } else if (py) {
+      pyDetail = '<h3 class="section-label">SteamPY 在售 CDK Key 报价</h3><div class="muted small">' + esc(py.quotes_message || py.message || 'SteamPY 当前暂无在售 CDK 报价') + '</div>';
     }
     openModal(
       '<div class="modal-head"><h3 class="modal-title">' + esc(game.name) + ' <span class="muted small">AppID ' + game.appid + '</span></h3><button class="modal-close" data-close>×</button></div>' +
@@ -1401,9 +1391,8 @@
       var pyCls = 'py-line' + (py.is_cheaper ? ' cheaper' : '') + (py.is_low_key ? ' lowkey' : '');
       var pyParts = ['<span class="py-brand">SteamPY</span>'];
       if (py.has_cdk) pyParts.push('<span class="py-price">CDK ' + fmtBase(py.key_price) + '</span>');
-      else pyParts.push('<span class="py-sub">无 CDK 报价</span>');
-      if (py.dai_price !== null && py.dai_price !== undefined) pyParts.push('<span class="py-sub">代购 ' + fmtBase(py.dai_price) + '</span>');
-      if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) pyParts.push('<span class="py-off">' + esc(py.cheapest_source || 'SteamPY') + '低于参照价 ' + py.discount_pct + '%</span>');
+      else pyParts.push('<span class="py-sub">无在售 CDK</span>');
+      if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) pyParts.push('<span class="py-off">低于参照价 ' + py.discount_pct + '%</span>');
       if (py.is_low_key) pyParts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ ' + py.threshold_pct + '%）</span>');
       html += '<div class="' + pyCls + '" title="' + esc('参照价：' + (py.reference_note || '国区实际价格') + ' ' + fmtBase(py.reference_price) + '；更新于 ' + (py.fetched_at || '-')) + '">' + pyParts.join('') + '</div>';
       if (py.quotes && py.quotes.length) {
@@ -1908,14 +1897,18 @@
       '<div class="field"><label>Steam 安装目录（steam.install_path，可留空自动探测）</label><input class="input" id="cfgSteam" value="' + esc(d.steam.install_path || '') + '" placeholder="例如 E:/Steam"></div>' +
       '<div class="field"><label>SteamPY 第三方价格（steampy.com · 实时数据 · 可关闭）</label>' +
       '<label class="toggle-chip' + (d.steampy && d.steampy.enabled ? ' on' : '') + '"><input type="checkbox" id="cfgSteampyEnabled"' + (d.steampy && d.steampy.enabled ? ' checked' : '') + '><span class="switch"></span><span>开启 SteamPY 实时价格与低价 Key 监控</span></label>' +
-      '<div class="hint">开启后自动启动实时扫描：<b>最多 ' + (d.steampy ? d.steampy.live_rounds : 5) + ' 轮，每轮完成后间隔 ' + (d.steampy ? d.steampy.live_interval_seconds : 60) + ' 秒，之后自动停止</b>；如需继续请手动点「启动实时扫描」。SteamPY 价格不缓存 24 小时，每次扫描均为实时数据（仅复用 Steam 购买选项列表）。关闭后不会访问 steampy.com。</div></div>' +
+      '<div class="hint">开关即时生效。开启后自动启动实时扫描：<b>最多 ' + (d.steampy ? d.steampy.live_rounds : 5) + ' 轮，每轮完成后间隔 ' + (d.steampy ? d.steampy.live_interval_seconds : 60) + ' 秒，之后自动停止</b>；如需继续请手动点「启动实时扫描」。SteamPY 价格不缓存，均为实时数据（仅复用 Steam 购买选项列表）。关闭后不会访问 steampy.com。</div></div>' +
       '<div class="field-row"><div class="field"><label>低价 Key 阈值（%，默认 70）</label><input class="input" id="cfgSteampyRatio" type="number" min="5" max="99" step="1" value="' + (d.steampy ? d.steampy.threshold_pct : 70) + '"><div class="hint">SteamPY 有效 CDK 价 ≤ 参照价 × 该比例时提示“低价 Key”（0.10 占位价不计）。</div></div>' +
-      '<div class="field"><label>SteamPY accessToken（可选，用于显示在售报价前 5 名）</label><input class="input" id="cfgSteampyToken" type="password" placeholder="' + (d.steampy && d.steampy.access_token_set ? '已配置（输入新值可覆盖，留空保持不变）' : '粘贴浏览器 localStorage 中的 accessToken') + '"><div class="hint">浏览器登录 steampy.com 后按 F12 → Application/存储 → Local Storage → 复制 <b>accessToken</b> 的值粘贴到这里；配置后愿望单详情与商店侧栏会显示当前在售 CDK 报价前 5 名（卖家/单价/折扣/库存）。不配置也能使用聚合最低价。</div></div>' +
+      '<div class="field"><label>SteamPY 本地登录态（自动获取，无需手填）</label>' +
+      '<div class="py-token-status ' + (d.steampy && d.steampy.token_ok ? 'ok' : 'warn') + '">' +
+      (d.steampy && d.steampy.token_ok ? '✓ ' : '! ') + esc((d.steampy && d.steampy.token_source) || '尚未检测到本地 SteamPY 登录态') + '</div>' +
+      '<div class="hint">程序会自动从本机 Edge/Chrome 浏览器存储读取并验证 SteamPY accessToken，用于获取<b>在售 CDK 报价前 5 名</b>；只需在浏览器登录过 steampy.com。若登录后仍提示未检测到，点下方「重新检测本地登录态」。</div></div>' +
       '<div class="field"><label>低价 Key 参照价（默认国区实际价格）</label><select class="select" id="cfgSteampyBaseline">' +
       '<option value="cn"' + (d.steampy && d.steampy.baseline === 'cn' ? ' selected' : '') + '>国区实际价格</option>' +
       '<option value="lowest"' + (d.steampy && d.steampy.baseline === 'lowest' ? ' selected' : '') + '>所有地区账户最低价</option></select>' +
       '<div class="hint">决定“低于现价”与“低价 Key”的比较基准；无国区报价时自动回退所有地区账户最低价。</div></div></div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" id="cfgSave">保存设置</button>' +
+      '<button class="btn ghost" id="cfgSteampyDetect">重新检测本地登录态</button>' +
       '<button class="btn ghost" id="cfgSteampyLive">启动实时扫描（最多 5 轮 · 每轮间隔 1 分钟）</button></div></div>' +
       '<div class="card"><div class="card-title">程序信息</div><div class="kv">' +
       '<div class="k">版本</div><div class="v">v' + esc(d.version) + '</div>' +
@@ -1937,8 +1930,6 @@
       var pyRatioEl = document.getElementById('cfgSteampyRatio');
       var pyRatio = pyRatioEl ? parseFloat(pyRatioEl.value) : NaN;
       if (!isNaN(pyRatio)) payload.steampy_low_ratio = pyRatio;
-      var pyTokenEl = document.getElementById('cfgSteampyToken');
-      if (pyTokenEl && pyTokenEl.value.trim()) payload.steampy_access_token = pyTokenEl.value.trim();
       api('/api/config', { method: 'POST', body: payload }).then(function (res) {
         toast('设置已保存' + (res.saved && res.saved.length ? '：' + res.saved.join('、') : ''), 'success');
         if (res.live_job) toast('已开启 SteamPY 实时扫描（最多 5 轮，每轮间隔 1 分钟后自动停止）', 'info');
@@ -1946,6 +1937,32 @@
         state.data.config = res.config;
         renderSettings();
       }).catch(function (err) { toast(err.message, 'error'); });
+    };
+    var pyEnabledEl = document.getElementById('cfgSteampyEnabled');
+    if (pyEnabledEl) pyEnabledEl.onchange = function () {
+      pyEnabledEl.closest('label').classList.toggle('on', pyEnabledEl.checked);
+      api('/api/config', { method: 'POST', body: { steampy_enabled: pyEnabledEl.checked } }).then(function (res) {
+        toast(pyEnabledEl.checked ? 'SteamPY 已开启（实时扫描已启动，最多 5 轮）' : 'SteamPY 已关闭，不再访问 steampy.com', 'success');
+        if (res.live_job_error) toast(res.live_job_error, 'warn');
+        state.data.config = res.config;
+        renderSettings();
+      }).catch(function (err) { pyEnabledEl.checked = !pyEnabledEl.checked; toast(err.message, 'error'); });
+    };
+    var pyBaseEl = document.getElementById('cfgSteampyBaseline');
+    if (pyBaseEl) pyBaseEl.onchange = function () {
+      api('/api/config', { method: 'POST', body: { steampy_baseline: pyBaseEl.value } }).then(function (res) {
+        toast('低价 Key 参照价已切换为：' + (pyBaseEl.value === 'cn' ? '国区实际价格' : '所有地区账户最低价'), 'success');
+        state.data.config = res.config;
+      }).catch(function (err) { toast(err.message, 'error'); });
+    };
+    var pyDetectBtn = document.getElementById('cfgSteampyDetect');
+    if (pyDetectBtn) pyDetectBtn.onclick = function () {
+      pyDetectBtn.disabled = true;
+      api('/api/steampy/detect-token', { method: 'POST', body: {}, timeoutMs: 30000 }).then(function (res) {
+        toast(res.ok ? '已从本机浏览器自动获取 SteamPY 登录态' : (res.source || '未检测到本地登录态'), res.ok ? 'success' : 'warn');
+        state.data.config = res.config;
+        renderSettings();
+      }).catch(function (err) { toast(err.message, 'error'); pyDetectBtn.disabled = false; });
     };
     var pyLiveBtn = document.getElementById('cfgSteampyLive');
     if (pyLiveBtn) pyLiveBtn.onclick = function () {

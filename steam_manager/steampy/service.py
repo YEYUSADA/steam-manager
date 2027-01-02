@@ -189,10 +189,21 @@ def sync_steampy_prices(
 
     owns_client = http_client is None
     client = http_client or _make_http_client(timeout=timeout, proxy=proxy)
+    # 优先使用配置令牌；否则从本机浏览器 Local Storage 自动发现并验证（无需用户手填）
+    from steam_manager.steampy.browser_token import get_access_token
+
+    access_token, token_source = get_access_token(ctx.config, proxy=proxy, force=False)
+    try:
+        ctx.repos.settings.set_json(
+            "steampy_token_status",
+            {"ok": bool(access_token), "source": token_source, "checked_at": now_text},
+        )
+    except Exception:  # noqa: BLE001 - 状态写入失败不影响价格同步
+        pass
     steam_py = SteamPyClient(
         client=client,
         base_url=STEAMPY_BASE,
-        access_token=str(ctx.config.get("steampy.access_token", "") or "").strip() or None,
+        access_token=access_token,
     )
 
     # 1) 先筛选待查询项（缓存命中的直接计数）

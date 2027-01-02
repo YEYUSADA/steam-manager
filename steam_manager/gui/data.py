@@ -16,7 +16,6 @@ from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS, minor_unit_expo
 from steam_manager.steam_api.errors import SteamError
 from steam_manager.steampy.client import (
     CDK_DETAIL_URL,
-    HOT_GAME_DETAIL_URL,
     NO_CDK_PRICE,
     options_from_json,
     quotes_from_json,
@@ -97,6 +96,10 @@ def steampy_config(ctx: AppContext) -> Dict[str, Any]:
         live_interval = min(600, max(1, int(ctx.config.get("steampy.live_interval_seconds", 60) or 60)))
     except (TypeError, ValueError):
         live_interval = 60
+    try:
+        token_status = ctx.repos.settings.get_json("steampy_token_status") or {}
+    except Exception:  # noqa: BLE001 - 状态读取失败不影响配置
+        token_status = {}
     return {
         "enabled": bool(ctx.config.get("steampy.enabled", True)),
         "low_price_ratio": round(ratio, 4),
@@ -106,8 +109,10 @@ def steampy_config(ctx: AppContext) -> Dict[str, Any]:
         "cache_hours": cache_hours,
         "live_rounds": live_rounds,
         "live_interval_seconds": live_interval,
-        # 绝不回传令牌本身，仅告知前端是否已配置（用于展示在售报价区块）
+        # 绝不回传令牌本身，仅告知前端本地登录态来源与状态
         "access_token_set": bool(str(ctx.config.get("steampy.access_token", "") or "").strip()),
+        "token_ok": bool(token_status.get("ok")),
+        "token_source": str(token_status.get("source") or "尚未检测到本地 SteamPY 登录态"),
     }
 
 
@@ -218,46 +223,15 @@ def _steampy_payload(
     reference_note: str = "",
     token_configured: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """把 SteamPY 缓存行整理为愿望单卡片使用的结构（含与参照价的比较）。"""
+    """整理 SteamPY 在售 CDK Key 报价（仅 Key，不含代购/市场价）与参照价比较。"""
     if not row:
         return None
-    found = bool(row.get("found"))
-    key_cny = row.get("key_price")
-    # 兼容 v0.7.0 旧缓存：0.10 是 SteamPY 无 CDK 占位值，绝不能当作真实低价
-    if key_cny is not None and float(key_cny) <= NO_CDK_PRICE:
-        key_cny = None
-    dai_cny = row.get("dai_price")
-    market_cny = row.get("market_price")
 
     def _base(value: Any) -> Optional[float]:
         if value is None or not cny_rate:
             return None
         return round(float(value) / cny_rate, 2)
 
-    key_base = _base(key_cny)
-    dai_base = _base(dai_cny)
-    market_base = _base(market_cny)
-    ref = reference_price if reference_price is not None else min_price
-    current = float(ref) if ref is not None else None
-    has_cdk = key_base is not None
-    # 低于现价：CDK 价或代购价任一低于当前 Steam 最低价即高亮；低价 Key 仅按真实 CDK 价判定
-    cheaper_candidates = [(v, "CDK") for v in (key_base,) if v is not None] + [
-        (v, "代购") for v in (dai_base,) if v is not None
-    ]
-    cheapest_base, cheapest_source = (
-        min(cheaper_candidates, key=lambda item: item[0]) if cheaper_candidates else (None, "")
-    )
-    is_cheaper = bool(
-        found and current is not None and cheapest_base is not None and cheapest_base < current - 0.005
-    )
-    is_low_key = bool(
-        found and has_cdk and current and current > 0 and key_base is not None
-        and key_base <= current * ratio + 1e-9
-    )
-    discount_pct: Optional[int] = None
-    if is_cheaper and current and current > 0 and cheapest_base is not None:
-        discount_pct = int(round((1 - cheapest_base / current) * 100))
-    game_id = row.get("game_id")
     raw_quotes = quotes_from_json(row.get("quotes_json"))
     quotes = []
     for quote in raw_quotes[:5]:
@@ -269,30 +243,49 @@ def _steampy_payload(
                 "price": q_base,
                 "discount": quote.discount,
                 "stock": quote.stock,
-                "is_lowest": bool(q_base is not None and key_base is not None and abs(q_base - key_base) < 0.005),
+                "sale_id": quote.sale_id,
             }
         )
+    # 只认真实在售 CDK 报价：有在售报价时以最低一条为准；无在售报价时不展示代购/市场价
+    if quotes:
+        key_cny = min(q["price_cny"] for q in quotes)
+        key_base = min(q["price"] for q in quotes if q["price"] is not None) if any(q["price"] is not None for q in quotes) else None
+        for q in quotes:
+            q["is_lowest"] = bool(q["price"] is not None and key_base is not None and abs(q["price"] - key_base) < 0.005)
+    else:
+        raw_key = row.get("key_price")
+        key_cny = raw_key if raw_key is not None and float(raw_key) > NO_CDK_PRICE else None
+        key_base = _base(key_cny)
+    has_cdk = key_base is not None
+    found = has_cdk
+    ref = reference_price if reference_price is not None else min_price
+    current = float(ref) if ref is not None else None
+    is_cheaper = bool(found and current is not None and key_base is not None and key_base < current - 0.005)
+    is_low_key = bool(
+        found and current and current > 0 and key_base is not None
+        and key_base <= current * ratio + 1e-9
+    )
+    discount_pct: Optional[int] = None
+    if is_cheaper and current and current > 0 and key_base is not None:
+        discount_pct = int(round((1 - key_base / current) * 100))
+    game_id = row.get("game_id")
     if quotes:
         quotes_message = ""
     elif token_configured:
-        quotes_message = "暂无在售报价（该游戏可能没有卖家在售，或 accessToken 已失效）"
+        quotes_message = "SteamPY 当前暂无在售 CDK 报价"
     else:
-        quotes_message = "暂无在售报价（在设置页配置 SteamPY accessToken 后，可显示在售报价前 5 名）"
+        quotes_message = "未检测到本机 SteamPY 登录态，无法获取在售 CDK 报价"
     return {
         "found": found,
         "has_cdk": has_cdk,
         "quotes": quotes,
         "quotes_message": quotes_message,
         "quotes_count": len(quotes),
-        "message": row.get("message") or "",
+        "message": "" if has_cdk else (row.get("message") or quotes_message),
         "key_price_cny": key_cny,
-        "dai_price_cny": dai_cny,
-        "market_price_cny": market_cny,
         "key_price": key_base,
-        "dai_price": dai_base,
-        "market_price": market_base,
-        "cheapest_price": cheapest_base,
-        "cheapest_source": cheapest_source,
+        "cheapest_price": key_base,
+        "cheapest_source": "CDK" if has_cdk else "",
         "is_cheaper": is_cheaper,
         "is_low_key": is_low_key,
         "reference_price": round(current, 2) if current is not None else None,
@@ -307,7 +300,7 @@ def _steampy_payload(
         "options_count": len(options_from_json(row.get("options_json"))),
         "game_id": game_id,
         "url": CDK_DETAIL_URL.format(game_id=game_id) if game_id else "",
-        "hot_url": HOT_GAME_DETAIL_URL.format(game_id=game_id) if game_id else "",
+        "hot_url": "",
         "fetched_at": row.get("fetched_at") or "",
     }
 

@@ -745,3 +745,9 @@ h3.section-label:first-child { margin-top: 0; }
 .py-quote.lowest .q-price { color: #c9ec67; }
 .py-quote .mk.low { margin-left: 4px; padding: 0 6px; border-radius: 999px; font-size: 10px;
   background: rgba(164, 208, 7, 0.18); color: #c9ec67; }
+
+/* SteamPY 本地登录态状态 */
+.py-token-status { padding: 8px 11px; border-radius: 6px; font-size: 12px; line-height: 1.6;
+  border: 1px solid var(--line); background: rgba(255,255,255,0.04); color: #b7c8d6; }
+.py-token-status.ok { color: #c9ec67; border-color: rgba(164,208,7,0.35); background: rgba(164,208,7,0.08); }
+.py-token-status.warn { color: #f4d6a8; border-color: rgba(229,181,103,0.35); background: rgba(229,181,103,0.08); }

@@ -118,3 +118,23 @@ def _offline_session_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         StoreSessionApi, "_real_is_operable", StoreSessionApi.is_operable, raising=False
     )
     monkeypatch.setattr(StoreSessionApi, "is_operable", lambda self: (True, "商店 Cookie 可用"))
+
+
+@pytest.fixture(autouse=True)
+def _offline_browser_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SteamPY 同步测试默认不读取本机浏览器令牌，避免真实网络请求。"""
+    from steam_manager.steampy import browser_token
+
+    monkeypatch.setattr(
+        browser_token, "get_access_token", lambda config, **kw: (None, "测试离线（无本地浏览器令牌）")
+    )
+
+
+@pytest.fixture(autouse=True)
+def _offline_browser_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SteamPY 同步测试默认不读取本机浏览器令牌，避免真实网络请求。"""
+    from steam_manager.steampy import browser_token
+
+    monkeypatch.setattr(
+        browser_token, "get_access_token", lambda config, **kw: (None, "测试离线（无本地浏览器令牌）")
+    )
