@@ -69,6 +69,7 @@ from steam_manager.gui.jobs import (
 )
 from steam_manager.gui.store_gateway import StoreGateway
 from steam_manager.gui.store_proxy import StoreProxy
+from steam_manager.steam_api.proxy import resolve_proxy, resolve_proxy_info
 from steam_manager.steam_api.ratelimit import policy_from_config
 
 logger = logging.getLogger(__name__)
@@ -205,9 +206,9 @@ class LoginController:
             ctx = self._quiet_ctx()
             client: Optional[httpx.Client] = None
             try:
-                proxy = ctx.config.get("http.proxy") or None
+                proxy, proxy_source = resolve_proxy_info(ctx.config)
                 http_timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
-                client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
+                client = build_login_http_client(proxy=proxy, timeout=http_timeout)
                 login = SteamWebLogin(client)
                 target = LoginTarget(0, "等待扫码（自动识别账号）", "")
                 saved: List[str] = []
@@ -262,6 +263,9 @@ class LoginController:
                 if self._job is not None:
                     self._job_finished = False
                     self._job.set_progress(10, "正在生成登录二维码…")
+                    self._job.log(
+                        f"登录网络：使用代理 {proxy}（{proxy_source}）" if proxy else "登录网络：直连（未检测到可用代理）"
+                    )
                     self._job.log("扫码登录开始：只需用手机 Steam 令牌扫描二维码并确认，账号会自动识别")
                 orchestrator.start()
                 # 后台守候：即使登录弹窗已关闭，扫码完成后也会把结果同步进任务队列
@@ -597,9 +601,13 @@ class PasswordLoginController:
             account_name = account_name or self._existing_login_name(ctx, label)
             if not account_name:
                 raise ValueError("未能确定 Steam 登录名，请显式填写")
-            proxy = ctx.config.get("http.proxy") or None
+            proxy, proxy_source = resolve_proxy_info(ctx.config)
+            if self._job is not None:
+                self._job.log(
+                    f"登录网络：使用代理 {proxy}（{proxy_source}）" if proxy else "登录网络：直连（未检测到可用代理）"
+                )
             http_timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
-            client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
+            client = build_login_http_client(proxy=proxy, timeout=http_timeout)
             login = SteamPasswordLogin(client)
             result = login.login(
                 account_name,
@@ -1270,7 +1278,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/steampy/detect-token":
                 from steam_manager.steampy.browser_token import discover_browser_access_token
 
-                proxy = str(Config(self.server.config_path).get("http.proxy", "") or "").strip() or None
+                proxy = resolve_proxy(Config(self.server.config_path))
                 token, source = discover_browser_access_token(proxy=proxy, force=True)
                 with _quiet_context(self.server.config_path) as ctx:
                     ctx.repos.settings.set_json(
@@ -1334,9 +1342,9 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                     secrets = ctx.secrets.get(account.id)
                     if not secrets.has_store_session():
                         raise ValueError("该账号尚未保存商店 Cookie，请先登录")
-                    proxy = ctx.config.get("http.proxy") or None
+                    proxy = resolve_proxy(ctx.config)
                     timeout = float(ctx.config.get("http.timeout_seconds", 20.0))
-                    client = build_cookie_http_client(secrets.cookies or {}, proxy=str(proxy) if proxy else None, timeout=timeout)
+                    client = build_cookie_http_client(secrets.cookies or {}, proxy=proxy, timeout=timeout)
                     create_api_key = bool(body.get("create_api_key"))
                     api_key_domain = (
                         _validate_api_key_domain(body.get("api_key_domain"))

@@ -34,6 +34,7 @@ from steam_manager.cli.login_web import (
     build_login_http_client,
     create_login_web_server,
 )
+from steam_manager.steam_api.proxy import resolve_proxy
 from steam_manager.storage.models import Account
 
 account_app = typer.Typer(help="管理 Steam 账号（别名、钱包地区、凭据）", no_args_is_help=True)
@@ -287,7 +288,7 @@ def account_login(
             ui.info("所有启用的账号都已配置商店 Cookie，无需重新授权；如需强制刷新请显式指定账号别名。")
             return
 
-    proxy = app_ctx.config.get("http.proxy") or None
+    proxy = resolve_proxy(app_ctx.config)
     http_timeout = float(app_ctx.config.get("http.timeout_seconds", 20.0))
     http_client = build_login_http_client(proxy=str(proxy) if proxy else None, timeout=http_timeout)
     login = SteamWebLogin(http_client)
@@ -378,7 +379,7 @@ def _print_bound_profile(profile: Any, *, title: str = "自动绑定结果") -> 
 
 def _login_http_settings(app_ctx: AppContext) -> tuple:
     """返回登录 HTTP 客户端的代理与超时参数。"""
-    proxy = app_ctx.config.get("http.proxy") or None
+    proxy = resolve_proxy(app_ctx.config)
     timeout = float(app_ctx.config.get("http.timeout_seconds", 20.0))
     return str(proxy) if proxy else None, timeout
 

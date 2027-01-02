@@ -352,6 +352,8 @@ def test_gui_static_includes_diagnostics_accounts_and_steampy_ui(gui_server):
         "login-remind",
         "/api/login/password",
         "请牢记该账号的登录名与密码",
+        "passRetryBtn",
+        "当前生效代理",
         "AbortController",
         "openDiagnosticsModal",
         "SteamPY",

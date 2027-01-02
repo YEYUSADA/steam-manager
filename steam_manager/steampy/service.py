@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
+from steam_manager.steam_api.proxy import resolve_proxy
 from steam_manager.steampy.client import (
     DEFAULT_HEADERS,
     MATURE_COOKIES,
@@ -176,7 +177,7 @@ def sync_steampy_prices(
     cache_hours = float(ctx.config.get("steampy.cache_hours", 24) or 0)
     delay = max(0.0, float(ctx.config.get("steampy.delay_seconds", 0.25) or 0))
     timeout = float(ctx.config.get("http.timeout_seconds", 20.0) or 20.0)
-    proxy = str(ctx.config.get("http.proxy", "") or "").strip() or None
+    proxy = resolve_proxy(ctx.config)
     raw_workers = ctx.config.get("steampy.max_workers", None)
     try:
         workers = int(raw_workers) if raw_workers else (1 if http_client is not None else DEFAULT_WORKERS)

@@ -45,6 +45,7 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 from steam_manager.config import Config
+from steam_manager.steam_api.proxy import resolve_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ class StoreProxy:
 
     def _proxy_of(self) -> Optional[str]:
         config = Config(self._config_path)
-        return str(config.get("http.proxy", "") or "").strip() or None
+        return resolve_proxy(config)
 
     def close(self) -> None:
         """关闭 HTTP 客户端。"""

@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import httpx
 
 from steam_manager.config import Config
+from steam_manager.steam_api.proxy import resolve_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -452,7 +453,7 @@ class ImageCache:
                 return data, sniff_content_type(data, default_type)
             except OSError:
                 pass
-        proxy = str(config.get("http.proxy", "") or "").strip() or None
+        proxy = resolve_proxy(config)
 
         # 1) 旧版 CDN 固定路径优先（老游戏直接命中，避免每张图都调接口）
         for url in (_legacy_urls_all_hosts(appid, kind) if refresh else legacy_urls(appid, kind)):

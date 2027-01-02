@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 import httpx
 
 from steam_manager.auth.session import CookieFormatError, validate_session_cookies
+from steam_manager.steam_api.proxy import resolve_proxy
 from steam_manager.storage.db import now_iso
 
 logger = logging.getLogger(__name__)
@@ -233,7 +234,7 @@ class SessionGuard:
         if not force and last.get("date") == today and isinstance(last.get("items"), dict):
             return {**last, "skipped": True}
 
-        proxy = str(ctx.config.get("http.proxy", "") or "").strip() or None
+        proxy = resolve_proxy(ctx.config)
         timeout = float(ctx.config.get("http.timeout_seconds", 20.0) or 20.0)
         accounts = ctx.repos.accounts.list_all(enabled_only=True)
         items: Dict[str, Dict[str, Any]] = {}

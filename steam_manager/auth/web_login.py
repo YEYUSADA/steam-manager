@@ -30,6 +30,7 @@ from steam_manager.auth.session import (
     minimal_cookie_dict,
     validate_session_cookies,
 )
+from steam_manager.steam_api.proxy import network_hint
 
 logger = logging.getLogger(__name__)
 
@@ -102,12 +103,34 @@ class SteamWebLogin:
         self.last_steam_id: Optional[str] = None
 
     # ------------------------------------------------------------------ 内部请求
-    def _post_json(self, url: str, data: Mapping[str, str], *, headers: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-        """POST 表单并解析 JSON，统一错误处理（消息里不包含请求体，避免泄漏令牌）。"""
-        try:
-            response = self.http.post(url, data=dict(data), headers=dict(headers) if headers else None)
-        except httpx.HTTPError as exc:
-            raise WebLoginError(f"请求 Steam 登录接口失败：{type(exc).__name__}") from exc
+    def _post_json(
+        self,
+        url: str,
+        data: Mapping[str, str],
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        attempts: int = 3,
+    ) -> Dict[str, Any]:
+        """POST 表单并解析 JSON，统一错误处理（消息里不包含请求体，避免泄漏令牌）。
+
+        对网络层瞬时错误（连接被重置 / 读超时等）自动重试；仍失败时给出代理排查提示。
+        """
+        response: Optional[httpx.Response] = None
+        last_exc: Optional[httpx.HTTPError] = None
+        for attempt in range(max(1, attempts)):
+            try:
+                response = self.http.post(url, data=dict(data), headers=dict(headers) if headers else None)
+                last_exc = None
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt + 1 < max(1, attempts):
+                    time.sleep(0.5 * (attempt + 1))
+            except httpx.HTTPError as exc:
+                raise WebLoginError(f"请求 Steam 登录接口失败：{type(exc).__name__}") from exc
+        if last_exc is not None or response is None:
+            name = type(last_exc).__name__ if last_exc is not None else "NetworkError"
+            raise WebLoginError(f"请求 Steam 登录接口失败：{name}。{network_hint()}") from last_exc
         if response.status_code >= 400:
             raise WebLoginError(f"Steam 登录接口返回 HTTP {response.status_code}")
         try:

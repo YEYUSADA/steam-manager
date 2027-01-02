@@ -41,6 +41,7 @@ from steam_manager.auth.web_login import (
     SteamWebLogin,
     WebLoginError,
 )
+from steam_manager.steam_api.proxy import network_hint
 
 logger = logging.getLogger(__name__)
 
@@ -191,11 +192,26 @@ class SteamPasswordLogin:
         action: str,
         headers: Optional[Mapping[str, str]] = None,
     ) -> Tuple[httpx.Response, Dict[str, Any]]:
-        """POST 表单并解析 JSON（出错时不回显请求体，避免泄漏密码/令牌）。"""
-        try:
-            response = self.http.post(url, data=dict(data), headers=dict(headers) if headers else None)
-        except httpx.HTTPError as exc:
-            raise PasswordLoginError(f"{action}失败：网络请求异常（{type(exc).__name__}）") from exc
+        """POST 表单并解析 JSON（出错时不回显请求体，避免泄漏密码/令牌）。
+
+        网络层瞬时错误（连接被重置 / 超时）自动重试；仍失败时给出代理排查提示。
+        """
+        response: Optional[httpx.Response] = None
+        last_exc: Optional[httpx.HTTPError] = None
+        for attempt in range(3):
+            try:
+                response = self.http.post(url, data=dict(data), headers=dict(headers) if headers else None)
+                last_exc = None
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+            except httpx.HTTPError as exc:
+                raise PasswordLoginError(f"{action}失败：网络请求异常（{type(exc).__name__}）") from exc
+        if last_exc is not None or response is None:
+            name = type(last_exc).__name__ if last_exc is not None else "NetworkError"
+            raise PasswordLoginError(f"{action}失败：网络请求异常（{name}）。{network_hint()}") from last_exc
         if response.status_code >= 400:
             raise PasswordLoginError(f"{action}失败：HTTP {response.status_code}")
         self._check_eresult(response, action)
@@ -211,11 +227,27 @@ class SteamPasswordLogin:
 
     # ------------------------------------------------------------------ 协议步骤
     def encrypt_password(self, account_name: str, password: str) -> Tuple[str, str]:
-        """获取 RSA 公钥并用 PKCS#1 v1.5 加密密码，返回 ``(base64密文, 公钥时间戳)``。"""
-        try:
-            response = self.http.get(RSA_KEY_URL, params={"account_name": account_name})
-        except httpx.HTTPError as exc:
-            raise PasswordLoginError(f"获取 Steam RSA 公钥失败：{type(exc).__name__}") from exc
+        """获取 RSA 公钥并用 PKCS#1 v1.5 加密密码，返回 ``(base64密文, 公钥时间戳)``。
+
+        对连接被重置 / 读超时等网络瞬时错误重试 3 次；仍失败时提示检查代理
+        （``api.steampowered.com`` 在部分网络下需要代理才能访问）。
+        """
+        response: Optional[httpx.Response] = None
+        last_exc: Optional[httpx.HTTPError] = None
+        for attempt in range(3):
+            try:
+                response = self.http.get(RSA_KEY_URL, params={"account_name": account_name})
+                last_exc = None
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+            except httpx.HTTPError as exc:
+                raise PasswordLoginError(f"获取 Steam RSA 公钥失败：{type(exc).__name__}") from exc
+        if last_exc is not None or response is None:
+            name = type(last_exc).__name__ if last_exc is not None else "NetworkError"
+            raise PasswordLoginError(f"获取 Steam RSA 公钥失败：{name}。{network_hint()}") from last_exc
         if response.status_code >= 400:
             raise PasswordLoginError(f"获取 Steam RSA 公钥失败：HTTP {response.status_code}")
         self._check_eresult(response, "获取 RSA 公钥")

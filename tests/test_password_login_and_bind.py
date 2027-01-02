@@ -676,3 +676,75 @@ def test_gui_password_login_shows_progress_in_job_queue(tmp_path, sample_loginus
         assert any("Steam Guard" in line["text"] for line in job["lines"])
     finally:
         srv.close()
+
+
+# ---------------------------------------------------------------------- v0.7.7：登录网络容错
+def test_password_login_retries_transient_read_error_on_rsa_key(rsa_keys, monkeypatch):
+    """获取 RSA 公钥遇到瞬时的 ReadError（连接被重置）会自动重试，而不是直接失败。"""
+    _private, mod, exp = rsa_keys
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "GetPasswordRSAPublicKey" in str(request.url)
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise httpx.ReadError("connection reset", request=request)
+        return _rsa_response(mod, exp)
+
+    monkeypatch.setattr("steam_manager.auth.password_login.time.sleep", lambda _s: None)
+    login = SteamPasswordLogin(_make_client(handler))
+    encrypted_b64, timestamp = login.encrypt_password("alice", "pw")
+    assert calls["n"] == 3 and timestamp == "1700000000" and encrypted_b64
+
+
+def test_password_login_network_failure_gives_proxy_hint(rsa_keys, monkeypatch):
+    """RSA 公钥请求连续失败时，报错里明确提示检查代理（api.steampowered.com 需代理）。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ReadError("connection reset by peer", request=request)
+
+    monkeypatch.setattr("steam_manager.auth.password_login.time.sleep", lambda _s: None)
+    login = SteamPasswordLogin(_make_client(handler))
+    with pytest.raises(PasswordLoginError) as err:
+        login.encrypt_password("alice", "pw")
+    msg = str(err.value)
+    assert calls["n"] == 3
+    assert "获取 Steam RSA 公钥失败" in msg and "ReadError" in msg
+    assert "api.steampowered.com" in msg and "系统代理" in msg and "HTTP 代理" in msg
+
+
+def test_qr_login_retries_transient_network_error(rsa_keys, monkeypatch):
+    """扫码登录的认证接口同样对瞬时网络错误重试，连续失败时给出代理提示。"""
+    from steam_manager.auth.web_login import SteamWebLogin, WebLoginError
+
+    calls = {"n": 0}
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadError("reset", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "response": {
+                    "client_id": "cid", "request_id": "rid",
+                    "challenge_url": "https://s.team/q/1", "interval": 5,
+                }
+            },
+        )
+
+    monkeypatch.setattr("steam_manager.auth.web_login.time.sleep", lambda _s: None)
+    web = SteamWebLogin(_make_client(flaky))
+    challenge = web.begin_qr()
+    assert calls["n"] == 2 and challenge.client_id == "cid"
+
+    def always_fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("reset", request=request)
+
+    with pytest.raises(WebLoginError) as err:
+        SteamWebLogin(_make_client(always_fail)).begin_qr()
+    assert "api.steampowered.com" in str(err.value) and "系统代理" in str(err.value)
+
+

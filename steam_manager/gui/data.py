@@ -787,6 +787,9 @@ def build_rates(ctx: AppContext) -> Dict[str, Any]:
 # ---------------------------------------------------------------------- 配置 / 首页
 def build_config(ctx: AppContext) -> Dict[str, Any]:
     """给设置页与页脚用的配置摘要（代理已脱敏为空/原值均可，无敏感字段）。"""
+    from steam_manager.steam_api.proxy import resolve_proxy_info
+
+    effective_proxy, proxy_source = resolve_proxy_info(ctx.config)
     return {
         "version": __version__,
         "config_path": str(ctx.config.path),
@@ -798,6 +801,8 @@ def build_config(ctx: AppContext) -> Dict[str, Any]:
         },
         "http": {
             "proxy": str(ctx.config.get("http.proxy", "") or ""),
+            "effective_proxy": effective_proxy or "",
+            "proxy_source": proxy_source,
             "min_delay_seconds": float(ctx.config.get("http.min_delay_seconds", 1.0)),
             "max_delay_seconds": float(ctx.config.get("http.max_delay_seconds", 2.0)),
             "max_retries": int(ctx.config.get("http.max_retries", 3)),

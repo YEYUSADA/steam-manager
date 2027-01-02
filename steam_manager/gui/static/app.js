@@ -1889,7 +1889,9 @@
     var stopBtn = document.getElementById('passStopBtn');
     if (stopBtn) stopBtn.style.display = st.active ? '' : 'none';
     var footClose = document.getElementById('passFootClose');
-    if (footClose) footClose.style.display = st.active ? 'none' : '';
+    if (footClose) footClose.style.display = (!st.active && !st.error) ? '' : 'none';
+    var retryBtn = document.getElementById('passRetryBtn');
+    if (retryBtn) retryBtn.style.display = (!st.active && st.error) ? '' : 'none';
   }
 
   function showPasswordLoginStatus(st) {
@@ -1907,9 +1909,14 @@
       '<span class="login-switch" id="passToQr">改用扫码登录 →</span></div>' +
       '<div class="modal-foot"><button class="btn ghost" id="passStopBtn">停止登录</button>' +
       '<button class="btn ghost" id="passToQr2">扫码登录</button>' +
+      '<button class="btn ghost" data-close>关闭</button>' +
+      '<button class="btn primary" id="passRetryBtn" style="display:none">重新输入账号密码</button>' +
       '<button class="btn primary" id="passFootClose" data-close style="display:none">完成 / 关闭</button></div>'
     );
     renderPasswordLoginStatus(st);
+    document.getElementById('passRetryBtn').onclick = function () {
+      resetLoginState().then(function () { showPasswordLoginForm(); });
+    };
     document.getElementById('passToQr').onclick = function () {
       stopPassLoginPoll();
       api('/api/login/password/stop', { method: 'POST', body: {} })
@@ -1995,7 +2002,8 @@
       '<div class="settings-grid">' +
       '<div class="card"><div class="card-title">常用设置</div>' +
       '<div class="field"><label>汇率基准货币（exchange.base_currency，默认 CNY）</label><select class="select" id="cfgBase">' + baseOptions + '</select><div class="hint">选择后会自动联网获取以该货币为基准的汇率，并重算全部历史报价；愿望单最低价、容差与商店比价均随之切换。</div></div>' +
-      '<div class="field"><label>HTTP 代理（http.proxy）</label><input class="input" id="cfgProxy" value="' + esc(d.http.proxy || '') + '" placeholder="例如 http://127.0.0.1:7890；留空则直连或读环境变量"><div class="hint">程序不读取 Windows 系统代理；开了代理软件时请填写其 HTTP 端口。Steam 接口、商店搜索与图片下载都会使用这里。</div></div>' +
+      '<div class="field"><label>HTTP 代理（http.proxy）</label><input class="input" id="cfgProxy" value="' + esc(d.http.proxy || '') + '" placeholder="例如 http://127.0.0.1:7890（留空则自动读取系统代理 / 环境变量）"><div class="hint">Steam 接口、账号登录（api.steampowered.com）、商店搜索与图片下载都会使用代理。<b>留空时会自动读取 Windows 系统代理</b>（Clash / v2rayN 等开启「系统代理」即可生效），再退回环境变量；仍登录失败时请在这里手动填写代理端口。</div>' +
+      '<div class="py-token-status ' + (d.http && d.http.effective_proxy ? 'ok' : 'warn') + '" style="margin-top:6px">当前生效代理：' + esc((d.http && d.http.effective_proxy) || '未使用代理（直连）') + (d.http && d.http.proxy_source ? ' · 来源：' + esc(d.http.proxy_source) : '') + '</div></div>' +
       '<div class="field"><label>愿望单比价容差（wishlist.price_tolerance_cny，基准货币单位）</label><input class="input" id="cfgTol" type="number" step="0.01" min="0" value="' + Number(d.wishlist.price_tolerance_cny).toFixed(2) + '"><div class="hint">报价与最低价之差不超过此值的账号视为“目标账号”，会被加入/保留在愿望单；默认 1.00（含等号）。</div></div>' +
       '<div class="field"><label>Steam 安装目录（steam.install_path，可留空自动探测）</label><input class="input" id="cfgSteam" value="' + esc(d.steam.install_path || '') + '" placeholder="例如 E:/Steam"></div>' +
       '<div class="field"><label>SteamPY 第三方价格（steampy.com · 实时数据 · 可关闭）</label>' +

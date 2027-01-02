@@ -194,7 +194,7 @@ def test_static_pages_and_health(server):
     status, ico2 = http_json(server, "/favicon.ico")
     assert status == 200 and ico2[:4] == b"\x00\x00\x01\x00"
     status, health = http_json(server, "/api/health")
-    assert status == 200 and health["ok"] is True and health["version"] == "0.7.6"
+    assert status == 200 and health["ok"] is True and health["version"] == "0.7.7"
     status, _ = http_json(server, "/api/nope")
     assert status == 404
 

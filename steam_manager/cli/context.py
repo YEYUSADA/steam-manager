@@ -20,6 +20,7 @@ from steam_manager.steam_api.errors import SteamAuthError
 from steam_manager.steam_api.exchange import ExchangeRateService
 from steam_manager.steam_api.family_api import FamilyGroupsApi
 from steam_manager.steam_api.http import HttpJsonClient
+from steam_manager.steam_api.proxy import resolve_proxy
 from steam_manager.steam_api.ratelimit import (
     RetryPolicy,
     configure_default_policy,
@@ -121,7 +122,7 @@ class AppContext:
         policy = policy_from_config(config)
         configure_default_policy(policy)
         timeout = float(config.get("http.timeout_seconds", 20.0))
-        proxy = str(config.get("http.proxy", "") or "").strip() or None
+        proxy = resolve_proxy(config)
 
         public_http = HttpJsonClient(retry_policy=policy, timeout=timeout, proxy=proxy)
         store_api = StoreApi(
