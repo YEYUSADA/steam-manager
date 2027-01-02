@@ -832,6 +832,7 @@ class SteamPyDAO:
         found: bool = False,
         message: str = "",
         options_json: Optional[str] = None,
+        quotes_json: Optional[str] = None,
         sub_checked_at: Optional[str] = None,
         fetched_at: Optional[str] = None,
     ) -> None:
@@ -842,8 +843,8 @@ class SteamPyDAO:
                 """
                 INSERT INTO steampy_prices
                     (appid, sub_id, price_kind, key_price, market_price, dai_price, game_id,
-                     found, message, options_json, sub_checked_at, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     found, message, options_json, quotes_json, sub_checked_at, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(appid) DO UPDATE SET
                     sub_id = excluded.sub_id,
                     price_kind = excluded.price_kind,
@@ -854,6 +855,7 @@ class SteamPyDAO:
                     found = excluded.found,
                     message = excluded.message,
                     options_json = excluded.options_json,
+                    quotes_json = excluded.quotes_json,
                     sub_checked_at = excluded.sub_checked_at,
                     fetched_at = excluded.fetched_at
                 """,
@@ -868,6 +870,7 @@ class SteamPyDAO:
                     1 if found else 0,
                     message or "",
                     options_json if options_json is not None else "",
+                    quotes_json if quotes_json is not None else "",
                     sub_checked_at,
                     ts,
                 ),

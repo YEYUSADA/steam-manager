@@ -171,6 +171,21 @@ class HttpJsonClient:
         response = self._request("POST", url, data=data, headers=headers)
         return self._decode_json(response)
 
+    def fetch_status(self, url: str) -> int:
+        """发起一次**不限速、不重试**的 GET，仅返回 HTTP 状态码（不跟随跳转）。
+
+        用于批量写操作前的账号可操作性预检：每次预检如果也走 1–2 秒限速会显著拖慢任务，
+        且预检失败应快速失败。
+
+        Args:
+            url: 目标地址
+
+        Returns:
+            HTTP 状态码；网络异常抛出 httpx.HTTPError。
+        """
+        response = self._client.get(url, follow_redirects=False)
+        return response.status_code
+
     def close(self) -> None:
         """关闭底层 httpx 客户端（仅关闭自己创建的）。"""
         if self._owns_client:

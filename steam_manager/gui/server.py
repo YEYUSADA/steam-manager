@@ -712,6 +712,12 @@ def _update_config(config_path: Optional[Path], body: Dict[str, Any]) -> Dict[st
             raise ValueError("SteamPY 低价 Key 阈值需在 5% ~ 99% 之间（默认 70%）")
         cfg.set("steampy.low_price_ratio", round(ratio, 4), save=False)
         changed.append("steampy.low_price_ratio")
+    if "steampy_access_token" in body:
+        token = str(body.get("steampy_access_token") or "").strip()
+        if len(token) > 512:
+            raise ValueError("SteamPY accessToken 过长，请从浏览器 localStorage 复制 accessToken 的值")
+        cfg.set("steampy.access_token", token, save=False)
+        changed.append("steampy.access_token")
     if "steampy_baseline" in body:
         baseline = str(body.get("steampy_baseline") or "").strip().lower()
         if baseline not in ("cn", "lowest"):
@@ -1094,6 +1100,7 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                         reference_note=cfg["baseline_text"],
                         cny_rate=cny_rate,
                         ratio=float(cfg["low_price_ratio"]),
+                        token_configured=bool(cfg["access_token_set"]),
                     )
                 self._send_json({"appid": appid, "steampy": payload, "config": cfg})
                 return
@@ -1195,10 +1202,20 @@ class GuiRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/jobs/wishlist-apply":
+                # 1 小时内扫描过比价则默认直接复用上次预演计划，跳过重新扫描
+                use_cached_plan = body.get("use_cached_plan")
+                if use_cached_plan is None:
+                    use_cached_plan = True
                 self._submit(
                     "wishlist-apply",
                     "执行愿望单增删（真正修改 Steam）",
-                    lambda ctx, job: job_wishlist_sync(ctx, job, dry_run=False, force_rates=bool(body.get("force_rates"))),
+                    lambda ctx, job: job_wishlist_sync(
+                        ctx,
+                        job,
+                        dry_run=False,
+                        force_rates=bool(body.get("force_rates")),
+                        use_cached_plan=bool(use_cached_plan),
+                    ),
                 )
                 return
             if path == "/api/jobs/wishlist-add":

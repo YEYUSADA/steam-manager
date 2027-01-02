@@ -80,6 +80,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # 开启开关后自动连续实时扫描的轮数与间隔（完成后自动停止，需手动重启）
         "live_rounds": 5,
         "live_interval_seconds": 60,
+        # 可选 SteamPY 登录令牌（浏览器 localStorage 中的 accessToken）：
+        # 配置后可在商店侧栏 / 愿望单详情展示当前在售 CDK 报价前 5 名（该接口需要登录）
+        "access_token": "",
     },
 }
 

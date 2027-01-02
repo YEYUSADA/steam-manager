@@ -350,3 +350,57 @@ def test_executor_aborts_immediately_on_expired_store_cookie(repos):
     assert any("商店 Cookie 已失效" in w for w in warnings)
     audit_rows = repos.audit.recent(limit=10)
     assert len(audit_rows) == 1 and audit_rows[0].result == "auth_error"
+
+
+def test_executor_preflight_skips_inoperable_accounts_and_runs_parallel(repos):
+    """预检发现 Cookie 过期的账号直接跳过其动作；可操作账号正常执行。"""
+    service, _store, calls, warnings, accounts = build_env(repos, fail_labels={"us_alt"})
+    main_id = accounts["main"].id
+    actions = [
+        PlannedAction(appid=100, game_name="G100", account_id=main_id,
+                      account_label="main", action=ACTION_REMOVE, reason="已拥有"),
+        PlannedAction(appid=200, game_name="G200", account_id=main_id,
+                      account_label="main", action=ACTION_REMOVE, reason="已拥有"),
+        PlannedAction(appid=100, game_name="G100", account_id=accounts["us_alt"].id,
+                      account_label="us_alt", action=ACTION_ADD, reason="低价区"),
+    ]
+    report = service.executor.execute(actions, dry_run=False)
+    assert len(report.succeeded) == 2
+    assert len(report.failed) == 1 and "预检失败" in report.failed[0][1]
+    # 失败账号的写请求从未发出
+    assert all(call[0] == main_id for call in calls)
+    assert any("us_alt" in w and "预检" in w for w in warnings)
+
+
+def test_executor_raises_relogin_after_parallel_session_expiry(repos):
+    """并行执行中某账号会话失效：中止该账号剩余动作并统一抛出重新登录指引。"""
+    service, _store, calls, warnings, accounts = build_env(repos)
+    main_id = accounts["main"].id
+    us_id = accounts["us_alt"].id
+
+    class MainExpired:
+        def remove_from_wishlist(self, appid: int) -> None:
+            calls.append((main_id, ACTION_REMOVE, appid))
+            raise SteamSessionExpiredError(f"removefromwishlist({appid}) 失败：wishlistCount=0")
+
+    original_factory = service.executor.session_factory
+
+    def factory(account_id: int):
+        if account_id == main_id:
+            return MainExpired()
+        return original_factory(account_id)
+
+    service.executor.session_factory = factory
+    actions = [
+        PlannedAction(appid=100 + i, game_name=f"G{100 + i}", account_id=main_id,
+                      account_label="main", action=ACTION_REMOVE, reason="已拥有")
+        for i in range(3)
+    ] + [
+        PlannedAction(appid=100, game_name="G100", account_id=us_id,
+                      account_label="us_alt", action=ACTION_REMOVE, reason="高价区"),
+    ]
+    with pytest.raises(SteamSessionExpiredError, match="重新登录"):
+        service.executor.execute(actions, dry_run=False)
+    # main 只发了 1 个请求就中止；us_alt 正常完成
+    assert [c for c in calls if c[0] == main_id] == [(main_id, ACTION_REMOVE, 100)]
+    assert (us_id, ACTION_REMOVE, 100) in calls

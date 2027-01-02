@@ -671,3 +671,48 @@ def test_single_game_query_and_store_compare_steampy(gui_server, monkeypatch):
     status, cmp = http_json(gui_server, "/api/store/compare", method="POST", body={"appid": 620, "auto": True})
     assert status == 200 and cmp["steampy"] is not None and cmp["steampy"]["found"] is True
     assert cmp["steampy_config"]["baseline"] == "cn"
+
+
+# ---------------------------------------------------------------------- v0.7.3：在售报价前 5 名
+def test_list_quotes_parses_sellers_and_requires_token():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "accessToken=tok" in str(request.headers) or request.headers.get("accessToken") == "tok"
+        assert "listSale" in str(request.url) and "sort=keyPrice" in str(request.url)
+        return httpx.Response(200, json={
+            "success": True,
+            "result": {"content": [
+                {"id": "s2", "keyPrice": 30.0, "discount": 0.85, "stock": 2, "steamName": "卖家乙"},
+                {"id": "s1", "keyPrice": 26.0, "discount": None, "stock": 5, "steamName": "卖家甲"},
+                {"id": "s3", "keyPrice": "bad", "stock": 9, "steamName": "卖家丙"},
+            ], "totalElements": 2},
+        })
+
+    client = SteamPyClient(client=_client(handler), access_token="tok")
+    quotes = client.list_quotes("game-1")
+    assert [q.seller for q in quotes] == ["卖家甲", "卖家乙"]  # 价格升序
+    assert quotes[0].price == 26.0 and quotes[0].stock == 5 and quotes[1].discount == 0.85
+
+    anonymous = SteamPyClient(client=_client(handler))
+    assert anonymous.list_quotes("game-1") == ()
+
+
+def test_get_best_price_attaches_quotes_when_token_configured():
+    options = [PurchaseOption("subid", "1")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "getGame" in str(request.url):
+            return httpx.Response(200, json=_py_json(key=26.0, market=40.0, dai=38.0, gid="gid-9"))
+        return httpx.Response(200, json={"success": True, "result": {"content": [
+            {"id": "s1", "keyPrice": 26.0, "stock": 3, "steamName": "甲"},
+            {"id": "s2", "keyPrice": 27.5, "stock": 1, "steamName": "乙"},
+        ]}})
+
+    client = SteamPyClient(client=_client(handler), access_token="tok")
+    best = client.get_best_price(1, options)
+    assert best.has_cdk and len(best.quotes) == 2
+    assert best.quotes[0].seller == "甲" and best.quotes[0].price == 26.0
+    assert best.quotes_message == ""
+
+    no_token = SteamPyClient(client=_client(handler))
+    plain = no_token.get_best_price(1, options)
+    assert plain.quotes == () and "accessToken" in plain.quotes_message

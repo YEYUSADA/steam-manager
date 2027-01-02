@@ -29,6 +29,7 @@ from steam_manager.steampy.client import (
     fetch_purchase_options,
     options_from_json,
     options_to_json,
+    quotes_to_json,
 )
 
 logger = logging.getLogger(__name__)
@@ -188,7 +189,11 @@ def sync_steampy_prices(
 
     owns_client = http_client is None
     client = http_client or _make_http_client(timeout=timeout, proxy=proxy)
-    steam_py = SteamPyClient(client=client, base_url=STEAMPY_BASE)
+    steam_py = SteamPyClient(
+        client=client,
+        base_url=STEAMPY_BASE,
+        access_token=str(ctx.config.get("steampy.access_token", "") or "").strip() or None,
+    )
 
     # 1) 先筛选待查询项（缓存命中的直接计数）
     pending: Dict[int, Tuple[List[PurchaseOption], bool]] = {}
@@ -271,6 +276,7 @@ def sync_steampy_prices(
                         found=True,
                         message=price.message,
                         options_json=options_json,
+                        quotes_json=quotes_to_json(price.quotes),
                         sub_checked_at=now_text,
                         fetched_at=now_text,
                     )

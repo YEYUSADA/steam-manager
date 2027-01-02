@@ -18,6 +18,8 @@ from steam_manager.steampy.service import SteampySyncReport  # noqa: E402
 from steam_manager.storage.dao import Repositories  # noqa: E402
 from steam_manager.storage.db import Database  # noqa: E402
 
+_REAL_SESSION_IS_OPERABLE = None  # 由 _offline_session_preflight fixture 填充
+
 
 @pytest.fixture(autouse=True)
 def _offline_app_meta(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,3 +106,15 @@ def sample_loginusers() -> str:
 \t}
 }
 '''
+
+
+@pytest.fixture(autouse=True)
+def _offline_session_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GUI/流程测试中商店会话预检默认放行（真实 302 判定逻辑在 test_session_and_diagnostics 单测）。"""
+    from steam_manager.steam_api.endpoints import StoreSessionApi
+
+    # 把原始实现挂在类属性上，供 is_operable 单元测试还原（避免 GUI 测试触发真实 /account/ 预检）
+    monkeypatch.setattr(
+        StoreSessionApi, "_real_is_operable", StoreSessionApi.is_operable, raising=False
+    )
+    monkeypatch.setattr(StoreSessionApi, "is_operable", lambda self: (True, "商店 Cookie 可用"))

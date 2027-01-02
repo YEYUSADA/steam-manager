@@ -638,6 +638,28 @@ class StoreSessionApi:
         )
         self._check_result(data, "removefromwishlist", appid)
 
+    def is_operable(self) -> Tuple[bool, str]:
+        """轻量校验当前商店会话是否仍可执行愿望单写操作。
+
+        访问需要登录的 ``/account/`` 页（不跟随跳转、不限速、不重试）：
+        200 表示登录态可用；302 跳登录页 / 401 / 403 表示 Cookie 已过期；
+        网络异常或 5xx 只提示但不拦截（由实际写操作兜底，避免误伤可用账号）。
+
+        Returns:
+            ``(是否可操作, 说明)``。
+        """
+        try:
+            status = self.http.fetch_status(f"{BASE_STORE}/account/")
+        except Exception as exc:  # noqa: BLE001 - 预检网络异常不拦截，交给实际操作兜底
+            return True, f"预检网络异常（{exc}），放行执行；若失败请检查网络后重试"
+        if status == 200:
+            return True, "商店 Cookie 可用"
+        if status in (301, 302, 303, 307, 308):
+            return False, "商店 Cookie 已过期（Steam 要求重新登录）"
+        if status in (401, 403):
+            return False, f"Steam 拒绝访问（HTTP {status}），Cookie 可能已过期"
+        return True, f"预检 HTTP {status}（Steam 临时限流），放行执行；若失败请稍后重试"
+
     def _form(self, appid: int) -> Dict[str, str]:
         """构造写操作表单。"""
         form = {"sessionid": self.session_id, "appid": str(int(appid))}

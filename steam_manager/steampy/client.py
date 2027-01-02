@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 STEAMPY_BASE = "https://steampy.com"
 GAME_INFO_PATH = "/xboot/common/plugIn/getGame"
+LIST_SALE_PATH = "/xboot/steamKeySale/listSale"
 CDK_DETAIL_URL = STEAMPY_BASE + "/cdkDetail?name=cn&gameId={game_id}"
 HOT_GAME_DETAIL_URL = STEAMPY_BASE + "/hotGameDetail?gameId={game_id}"
 STEAM_STORE_APP_URL = "https://store.steampowered.com/app/{appid}/"
@@ -95,6 +96,72 @@ class PurchaseOption:
 
 
 @dataclass(frozen=True)
+class SteamPyQuote:
+    """SteamPY 一个在售 CDK 报价（卖家 / 单价 / 折扣 / 库存）。"""
+
+    seller: str
+    price: float  # CDK 单价（人民币元）
+    discount: Optional[float] = None  # 折扣（如 0.85 表示 85 折）
+    stock: Optional[int] = None
+    sale_id: Optional[str] = None
+
+    def as_dict(self) -> Dict[str, Any]:
+        """序列化到数据库 quotes_json。"""
+        return {
+            "seller": self.seller,
+            "price": self.price,
+            "discount": self.discount,
+            "stock": self.stock,
+            "sale_id": self.sale_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["SteamPyQuote"]:
+        """从数据库 JSON 还原；非法项返回 None。"""
+        if not isinstance(data, dict):
+            return None
+        price = _to_float(data.get("price"))
+        if price is None:
+            return None
+        discount = _to_float(data.get("discount"))
+        stock = data.get("stock")
+        try:
+            stock = int(stock) if stock is not None else None
+        except (TypeError, ValueError):
+            stock = None
+        return cls(
+            seller=str(data.get("seller") or "卖家"),
+            price=price,
+            discount=discount,
+            stock=stock,
+            sale_id=str(data.get("sale_id") or "") or None,
+        )
+
+
+def quotes_to_json(quotes: Sequence[SteamPyQuote]) -> str:
+    """把在售报价列表序列化为 JSON 字符串。"""
+    import json
+
+    return json.dumps([q.as_dict() for q in quotes], ensure_ascii=False, separators=(",", ":"))
+
+
+def quotes_from_json(text: Optional[str]) -> Tuple[SteamPyQuote, ...]:
+    """从数据库 JSON 字段还原在售报价列表。"""
+    import json
+
+    if not text:
+        return ()
+    try:
+        raw = json.loads(text)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(raw, list):
+        return ()
+    out = [q for q in (SteamPyQuote.from_dict(item) for item in raw) if q is not None]
+    return tuple(out)
+
+
+@dataclass(frozen=True)
 class SteamPyPrice:
     """单个 AppID（可能为多个购买选项汇总）后的 SteamPY 价格查询结果。"""
 
@@ -110,6 +177,8 @@ class SteamPyPrice:
     options_checked: int = 0
     options_total: int = 0
     error: bool = False  # True 表示所有选项均因网络/响应异常而失败（应重试，不应当作“未录入”缓存）
+    quotes: Tuple["SteamPyQuote", ...] = ()  # 当前在售 CDK 报价（价格升序，最多前 5）
+    quotes_message: str = ""  # 报价列表获取失败原因（空表示成功）
 
     @property
     def has_cdk(self) -> bool:
@@ -343,6 +412,7 @@ class SteamPyClient:
         timeout: float = 15.0,
         proxy: Optional[str] = None,
         base_url: str = STEAMPY_BASE,
+        access_token: Optional[str] = None,
     ) -> None:
         """初始化。
 
@@ -351,6 +421,8 @@ class SteamPyClient:
             timeout: 单次请求超时秒数
             proxy: 显式 HTTP(S) 代理；为 None 时沿用环境变量/直连
             base_url: SteamPY 站点根地址（测试可替换）
+            access_token: 可选 SteamPY 登录令牌（浏览器 localStorage 中的 ``accessToken``）；
+                配置后可查询在售 CDK 报价列表（该接口需要登录）
         """
         self._owns_client = client is None
         self._client = client or httpx.Client(
@@ -361,6 +433,7 @@ class SteamPyClient:
             trust_env=proxy is None,
         )
         self._base_url = base_url.rstrip("/")
+        self.access_token = (access_token or "").strip() or None
 
     def get_game_price(self, appid: int, sub_id: str, kind: str = "subid") -> SteamPyPrice:
         """查询单个购买选项的 SteamPY 价格。
@@ -390,6 +463,74 @@ class SteamPyClient:
             snippet = response.text[:80].replace("\n", " ")
             raise SteamPyError(f"SteamPY 响应不是合法 JSON：{snippet!r}") from exc
         return parse_game_response(int(appid), str(sub_id), payload, kind=kind or "subid")
+
+    def list_quotes(self, game_id: str, *, page_size: int = 5) -> Tuple[SteamPyQuote, ...]:
+        """查询某游戏当前在售 CDK 报价（价格升序，最多 ``page_size`` 条）。
+
+        接口 ``GET /xboot/steamKeySale/listSale`` 需要 SteamPY 登录（``accessToken`` 头）；
+        未配置令牌或令牌失效时返回空元组（不抛异常，由调用方提示）。
+
+        Args:
+            game_id: SteamPY 内部游戏 ID（来自 ``getGame`` 响应的 ``id`` 字段）
+            page_size: 返回条数上限
+
+        Returns:
+            按单价升序排列的报价元组；未登录/无报价/解析失败时返回空元组。
+        """
+        if not self.access_token or not game_id:
+            return ()
+        url = f"{self._base_url}{LIST_SALE_PATH}"
+        params = {
+            "gameId": str(game_id),
+            "pageNumber": 1,
+            "pageSize": max(1, int(page_size)),
+            "sort": "keyPrice",
+            "order": "asc",
+            "startDate": "",
+            "endDate": "",
+        }
+        headers = {"accessToken": self.access_token}
+        try:
+            response = self._client.get(url, params=params, headers=headers)
+        except httpx.HTTPError:
+            return ()
+        if response.status_code != 200:
+            return ()
+        try:
+            payload = response.json()
+        except ValueError:
+            return ()
+        result = payload.get("result") if isinstance(payload, dict) else None
+        content = result.get("content") if isinstance(result, dict) else None
+        if not isinstance(content, list):
+            return ()
+        out: List[SteamPyQuote] = []
+        for row in content:
+            if not isinstance(row, dict):
+                continue
+            price = _to_float(row.get("keyPrice"))
+            if price is None:
+                continue
+            seller = str(
+                row.get("steamName") or row.get("sellerName") or row.get("nickName") or row.get("userName") or "卖家"
+            )
+            discount = _to_float(row.get("discount"))
+            stock_raw = row.get("stock")
+            try:
+                stock = int(stock_raw) if stock_raw is not None else None
+            except (TypeError, ValueError):
+                stock = None
+            out.append(
+                SteamPyQuote(
+                    seller=seller,
+                    price=price,
+                    discount=discount,
+                    stock=stock,
+                    sale_id=str(row.get("id") or "") or None,
+                )
+            )
+        out.sort(key=lambda q: q.price)
+        return tuple(out[:page_size])
 
     def get_best_price(
         self,
@@ -461,18 +602,33 @@ class SteamPyClient:
             message = "该游戏暂无 CDK 报价（仅显示代购 / 余额购价）"
         else:
             message = "该游戏暂无 CDK / 代购报价（仅显示余额购价）"
+        # 在售报价列表需要 SteamPY 登录（accessToken）；未配置/失效时留空并在 quotes_message 说明
+        quotes: Tuple[SteamPyQuote, ...] = ()
+        quotes_message = ""
+        quotes_game_id = best_cdk_price.game_id if best_cdk_price.has_cdk else base_price.game_id
+        if self.access_token:
+            if quotes_game_id:
+                quotes = self.list_quotes(quotes_game_id)
+                if not quotes:
+                    quotes_message = "未能获取在售报价（accessToken 可能已失效，或该游戏暂无卖家在售）"
+            else:
+                quotes_message = "缺少 SteamPY 游戏 ID，无法查询在售报价"
+        else:
+            quotes_message = "未配置 SteamPY accessToken（设置页可填，配置后显示在售报价前 5 名）"
         return SteamPyPrice(
             appid=appid,
             sub_id=best_cdk_option.id if best_cdk_price.has_cdk else base_option.id,
             key_price=best_cdk_price.key_price,
             market_price=base_price.market_price or (min(market_prices) if market_prices else None),
             dai_price=base_price.dai_price or (min(dai_prices) if dai_prices else None),
-            game_id=best_cdk_price.game_id if best_cdk_price.has_cdk else base_price.game_id,
+            game_id=quotes_game_id,
             found=True,
             message=message,
             price_kind=best_cdk_option.kind if best_cdk_price.has_cdk else base_option.kind,
             options_checked=len(evaluated),
             options_total=len(todo),
+            quotes=quotes,
+            quotes_message=quotes_message,
         )
 
     def close(self) -> None:

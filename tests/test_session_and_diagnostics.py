@@ -16,6 +16,7 @@ from steam_manager.auth.session_guard import (
     check_web_api_key,
 )
 from steam_manager.cli.context import AppContext
+from tests.test_gui import flat_job_text, http_json, wait_job  # noqa: E402
 
 
 def _make_ctx(tmp_path) -> Tuple[AppContext, Any]:
@@ -234,7 +235,6 @@ def test_build_accounts_merges_session_status_and_has_password(tmp_path):
 # ---------------------------------------------------------------------- HTTP 接口
 def test_health_and_diagnostics_endpoints(gui_server, monkeypatch):
     from steam_manager.gui import diagnostics as gui_diagnostics
-    from tests.test_gui import http_json
 
     status, health = http_json(gui_server, "/api/health")
     assert status == 200 and health["ok"] is True
@@ -271,7 +271,6 @@ def test_health_and_diagnostics_endpoints(gui_server, monkeypatch):
 
 
 def test_gui_accounts_check_sessions_endpoint(gui_server, monkeypatch):
-    from tests.test_gui import http_json
 
     called = {}
 
@@ -340,7 +339,6 @@ def test_startup_self_check_reports_unreachable_port():
 
 def test_gui_static_includes_diagnostics_accounts_and_steampy_ui(gui_server):
     """前端静态资源包含诊断弹窗、登录态校验、保存密码登录与 SteamPY 界面。"""
-    from tests.test_gui import http_json
 
     status, js = http_json(gui_server, "/static/app.js")
     assert status == 200
@@ -357,6 +355,10 @@ def test_gui_static_includes_diagnostics_accounts_and_steampy_ui(gui_server):
         "cfgSteampyEnabled",
         "cfgSteampyRatio",
         "cfgSteampyBaseline",
+        "cfgSteampyToken",
+        "py-quotes",
+        "在售 CDK 报价",
+        "直接使用上次预演计划",
         "cfgSteampyLive",
         "/api/steampy/query",
         "/api/jobs/steampy-live",
@@ -392,3 +394,117 @@ def test_gui_server_handles_client_disconnect_without_traceback(caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert any("连接已中断" in m for m in msgs)
     assert not any("处理客户端请求时发生异常" in m for m in msgs)
+
+
+def test_store_session_check_follows_region_redirect_and_reports_hint():
+    """非登录 302（地区/语言跳转）应跟随并判为有效；登录跳转仍判为过期。"""
+    import httpx
+
+    from steam_manager.auth.session_guard import check_store_session
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/account/":
+            return httpx.Response(302, headers={"location": "/?l=schinese&cc=cn"})
+        if request.url.path == "/":
+            return httpx.Response(200, text="<html>account ok</html>")
+        return httpx.Response(404)
+
+    def make_client(cookies, *, proxy, timeout):
+        return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    cookies = {"sessionid": "sid-x", "steamLoginSecure": "7656||a.b.c"}
+    status, message = check_store_session(cookies, client=make_client(None, proxy=None, timeout=5))
+    assert status == "valid" and "跳转" in message and "Cookie 有效" in message
+
+    def login_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/account/":
+            return httpx.Response(302, headers={"location": "https://store.steampowered.com/login/"})
+        return httpx.Response(200)
+
+    status2, message2 = check_store_session(
+        {"sessionid": "sid-x", "steamLoginSecure": "7656||a.b.c"},
+        client=httpx.Client(transport=httpx.MockTransport(login_handler), follow_redirects=False),
+    )
+    assert status2 == "expired" and "重新登录" in message2
+
+
+def test_store_session_api_is_operable_rules(monkeypatch):
+    """预检：200 可用；302/401 过期；5xx 与网络异常放行执行。"""
+    from steam_manager.steam_api.endpoints import StoreSessionApi
+
+    # conftest autouse 已替换类方法，这里还原为真实实现后再验证
+    monkeypatch.setattr(StoreSessionApi, "is_operable", StoreSessionApi._real_is_operable)
+
+    class FakeHttp:
+        def __init__(self, status=None, exc=None):
+            self.status = status
+            self.exc = exc
+
+        def fetch_status(self, url):
+            if self.exc is not None:
+                raise self.exc
+            return self.status
+
+    session = StoreSessionApi.__new__(StoreSessionApi)
+    session.http = FakeHttp(200)
+    assert session.is_operable() == (True, "商店 Cookie 可用")
+    session.http = FakeHttp(302)
+    ok, message = session.is_operable()
+    assert ok is False and "重新登录" in message
+    session.http = FakeHttp(503)
+    ok3, message3 = session.is_operable()
+    assert ok3 is True and "放行" in message3
+    session.http = FakeHttp(exc=TimeoutError("timed out"))
+    ok4, message4 = session.is_operable()
+    assert ok4 is True and "网络异常" in message4
+
+
+def test_job_apply_reuses_plan_scanned_within_one_hour(gui_server, monkeypatch):
+    """1 小时内执行过扫描比价时，「执行增删」直接复用上次预演计划，不再重新扫描。"""
+    from steam_manager.gui import jobs as gui_jobs
+    from steam_manager.steam_api.endpoints import PriceInfo, StoreApi, WishlistEntry
+
+    scan_calls = {"n": 0}
+    real_save = gui_jobs._save_plan
+
+    def spy_save(ctx, planned, add_count, remove_count):
+        scan_calls["n"] += 1
+        assert planned, "dry-run 应产出计划"
+        return real_save(ctx, planned, add_count, remove_count)
+
+    monkeypatch.setattr(gui_jobs, "_save_plan", spy_save)
+
+    def fake_wishlist(self, steam_id64):
+        return [WishlistEntry(appid=620, name="Portal 2", priority=1)]
+
+    def fake_prices(self, appids, cc, default_currency=None):
+        minor = 9900 if str(cc).lower() == "cn" else 999
+        currency = "CNY" if str(cc).lower() == "cn" else "USD"
+        return {int(a): PriceInfo(int(a), True, currency, minor) for a in appids}
+
+    monkeypatch.setattr(StoreApi, "get_wishlist", fake_wishlist)
+    monkeypatch.setattr(StoreApi, "get_prices_bulk", fake_prices)
+    monkeypatch.setattr(StoreApi, "get_localized_names", lambda self, appids, **kw: {})
+    write_calls: List[str] = []
+    monkeypatch.setattr(
+        "steam_manager.steam_api.endpoints.StoreSessionApi.add_to_wishlist",
+        lambda self, appid: write_calls.append(("add", appid)),
+    )
+    monkeypatch.setattr(
+        "steam_manager.steam_api.endpoints.StoreSessionApi.remove_from_wishlist",
+        lambda self, appid: write_calls.append(("remove", appid)),
+    )
+    status, job = http_json(gui_server, "/api/jobs/wishlist-scan", method="POST", body={})
+    assert status == 202
+    finished = wait_job(gui_server, job["id"], timeout=40.0)
+    assert finished["status"] == "success" and scan_calls["n"] == 1
+
+    status, job2 = http_json(gui_server, "/api/jobs/wishlist-apply", method="POST", body={})
+    assert status == 202
+    finished2 = wait_job(gui_server, job2["id"], timeout=40.0)
+    assert finished2["status"] == "success", flat_job_text(finished2)
+    assert finished2["result"]["from_cached_plan"] is True
+    assert any("直接使用上次预演计划" in line["text"] for line in finished2["lines"])
+    # Fixture 中 main 直接拥有 620 → dry-run 计划为 3 个账号全部移除
+    assert finished2["result"]["executed_ok"] == 3
+    assert write_calls == [("remove", 620)] * 3

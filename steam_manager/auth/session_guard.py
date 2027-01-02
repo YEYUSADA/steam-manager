@@ -38,6 +38,20 @@ STORE_MISSING = "missing"
 STORE_ERROR = "error"
 
 
+def _join_url(base: str, location: str) -> Optional[str]:
+    """把 Location 头拼接为绝对地址；无法解析时返回 None。"""
+    if not location:
+        return None
+    if location.lower().startswith(("http://", "https://")):
+        return location
+    if not location.startswith("/"):
+        return None
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(base)
+    return f"{parts.scheme}://{parts.netloc}{location}"
+
+
 def _make_client(cookies: Optional[Mapping[str, str]], *, proxy: Optional[str], timeout: float) -> httpx.Client:
     """构造用于校验的 httpx 客户端（关闭自动重定向以识别跳转登录页）。"""
     client = httpx.Client(
@@ -81,8 +95,21 @@ def check_store_session(
     http = client or _make_client(cookies, proxy=proxy, timeout=timeout)
     try:
         response = http.get(STORE_ACCOUNT_URL)
+        # 非登录跳转（如地区/语言 302）不应直接判为异常：手动跟随最多 3 次后再判断
+        hops = 0
+        while (
+            response.status_code in (301, 302, 303, 307, 308)
+            and "/login" not in (response.headers.get("location") or "").lower()
+            and hops < 3
+        ):
+            hops += 1
+            location = response.headers.get("location") or ""
+            next_url = _join_url(STORE_ACCOUNT_URL, location)
+            if not next_url:
+                break
+            response = http.get(next_url)
     except httpx.HTTPError as exc:
-        return STORE_ERROR, f"网络异常，暂时无法校验：{exc}"
+        return STORE_ERROR, f"网络异常，暂时无法校验：{exc}（请检查代理设置后点「检查账号状态」重试）"
     finally:
         if owns:
             http.close()
@@ -91,10 +118,24 @@ def check_store_session(
     if response.status_code in (301, 302, 303, 307, 308) and "/login" in location:
         return STORE_EXPIRED, "商店 Cookie 已过期（Steam 要求重新登录）"
     if response.status_code == 200:
+        if hops:
+            return STORE_VALID, f"商店 Cookie 有效（Steam 地区跳转 {hops} 次后正常访问）"
         return STORE_VALID, "商店 Cookie 有效"
     if response.status_code in (401, 403):
         return STORE_EXPIRED, f"Steam 拒绝访问（HTTP {response.status_code}），Cookie 可能已过期"
-    return STORE_ERROR, f"Steam 返回 HTTP {response.status_code}"
+    if response.status_code in (301, 302, 303, 307, 308):
+        # 跳转目标既不是 /account/ 也不是登录页（例如社区/商店首页）：
+        # 账号通常仍可用，标记为异常但不要求重新登录，并给出处理建议
+        return (
+            STORE_ERROR,
+            f"Steam 返回 HTTP {response.status_code}（非登录跳转）：账号通常仍可正常使用；"
+            "可忽略此提示，或点「检查账号状态」重新校验；若愿望单操作报认证失败，请重新登录刷新 Cookie",
+        )
+    return (
+        STORE_ERROR,
+        f"Steam 返回 HTTP {response.status_code}：可能是 Steam 临时限流或网络问题，"
+        "账号通常仍可用；稍后点「检查账号状态」重新校验即可",
+    )
 
 
 def check_web_api_key(

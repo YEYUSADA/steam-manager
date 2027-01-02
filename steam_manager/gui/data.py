@@ -14,7 +14,13 @@ from steam_manager.library.aliases import expand_aliases
 from steam_manager.library.resolver import SOURCE_LABELS
 from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS, minor_unit_exponent
 from steam_manager.steam_api.errors import SteamError
-from steam_manager.steampy.client import CDK_DETAIL_URL, HOT_GAME_DETAIL_URL, NO_CDK_PRICE, options_from_json
+from steam_manager.steampy.client import (
+    CDK_DETAIL_URL,
+    HOT_GAME_DETAIL_URL,
+    NO_CDK_PRICE,
+    options_from_json,
+    quotes_from_json,
+)
 from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY
 from steam_manager.storage.db import now_iso
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
@@ -100,6 +106,8 @@ def steampy_config(ctx: AppContext) -> Dict[str, Any]:
         "cache_hours": cache_hours,
         "live_rounds": live_rounds,
         "live_interval_seconds": live_interval,
+        # 绝不回传令牌本身，仅告知前端是否已配置（用于展示在售报价区块）
+        "access_token_set": bool(str(ctx.config.get("steampy.access_token", "") or "").strip()),
     }
 
 
@@ -208,6 +216,7 @@ def _steampy_payload(
     reference_price: Optional[float] = None,
     reference_baseline: str = "lowest",
     reference_note: str = "",
+    token_configured: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """把 SteamPY 缓存行整理为愿望单卡片使用的结构（含与参照价的比较）。"""
     if not row:
@@ -249,9 +258,32 @@ def _steampy_payload(
     if is_cheaper and current and current > 0 and cheapest_base is not None:
         discount_pct = int(round((1 - cheapest_base / current) * 100))
     game_id = row.get("game_id")
+    raw_quotes = quotes_from_json(row.get("quotes_json"))
+    quotes = []
+    for quote in raw_quotes[:5]:
+        q_base = _base(quote.price)
+        quotes.append(
+            {
+                "seller": quote.seller,
+                "price_cny": quote.price,
+                "price": q_base,
+                "discount": quote.discount,
+                "stock": quote.stock,
+                "is_lowest": bool(q_base is not None and key_base is not None and abs(q_base - key_base) < 0.005),
+            }
+        )
+    if quotes:
+        quotes_message = ""
+    elif token_configured:
+        quotes_message = "暂无在售报价（该游戏可能没有卖家在售，或 accessToken 已失效）"
+    else:
+        quotes_message = "暂无在售报价（在设置页配置 SteamPY accessToken 后，可显示在售报价前 5 名）"
     return {
         "found": found,
         "has_cdk": has_cdk,
+        "quotes": quotes,
+        "quotes_message": quotes_message,
+        "quotes_count": len(quotes),
         "message": row.get("message") or "",
         "key_price_cny": key_cny,
         "dai_price_cny": dai_cny,
@@ -408,6 +440,7 @@ def build_wishlist(ctx: AppContext) -> Dict[str, Any]:
                 reference_note=py_ref_note,
                 cny_rate=py_cny_rate,
                 ratio=py_ratio,
+                token_configured=bool(py_cfg["access_token_set"]),
             )
             if py_enabled
             else None
@@ -1046,10 +1079,8 @@ def build_store_compare(
     py_cfg = steampy_config(ctx)
     py_payload = None
     if py_cfg["enabled"]:
-        # 进入游戏页（auto）30 秒内复用最近一次实时结果，显式刷新（refresh）则必定重新请求
-        py_row = query_steampy_for_app(
-            ctx, appid, throttle_seconds=30.0 if (auto and not refresh) else 0.0
-        )
+        # 按需求实时更新：进入游戏页（auto）与显式刷新都即时查询 SteamPY
+        py_row = query_steampy_for_app(ctx, appid, throttle_seconds=0.0)
         py_ref, py_ref_baseline, py_ref_note = steampy_reference_price(
             ctx, offers_raw, {a.id: a.country_code for a in accounts}, lowest_price
         )
@@ -1061,6 +1092,7 @@ def build_store_compare(
             reference_note=py_ref_note,
             cny_rate=cny_per_base(ctx),
             ratio=float(py_cfg["low_price_ratio"]),
+            token_configured=bool(py_cfg["access_token_set"]),
         )
     return {
         "appid": appid,

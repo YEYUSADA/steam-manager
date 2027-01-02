@@ -30,6 +30,10 @@ from steam_manager.wishlist.comparator import (
 )
 
 JobRunner = Callable[[AppContext, "Job"], Optional[Dict[str, Any]]]
+
+# 上次比价预演计划的 settings 键与有效期：1 小时内执行增删可直接复用，无需重新扫描
+LAST_PLAN_KEY = "wishlist_last_plan"
+PLAN_FRESH_SECONDS = 3600
 logger = logging.getLogger(__name__)
 
 
@@ -332,9 +336,22 @@ class JobManager:
 
 # ---------------------------------------------------------------------- 任务实现
 def job_wishlist_sync(
-    ctx: AppContext, job: Job, *, dry_run: bool, force_rates: bool = False
+    ctx: AppContext,
+    job: Job,
+    *,
+    dry_run: bool,
+    force_rates: bool = False,
+    use_cached_plan: bool = True,
 ) -> Dict[str, Any]:
-    """愿望单扫描 + 比价 + 计划（dry_run）或真正执行增删。"""
+    """愿望单扫描 + 比价 + 计划（dry_run）或真正执行增删。
+
+    执行增删时若 1 小时内已成功执行过扫描比价（DRY-RUN），直接复用上次预演计划，
+    跳过约 1–2 分钟的重新扫描；传 ``use_cached_plan=False`` 可强制重新扫描。
+    """
+    if not dry_run and use_cached_plan:
+        cached = _load_fresh_plan(ctx, job)
+        if cached is not None:
+            return _execute_cached_plan(ctx, job, cached, force_rates=force_rates)
     service = ctx.wishlist_service()
     mode = "预览比价（DRY-RUN，不修改 Steam）" if dry_run else "执行愿望单增删（会真正修改 Steam 愿望单）"
     symbol = base_symbol(ctx)
@@ -446,6 +463,7 @@ def job_wishlist_sync(
             price = f"{symbol}{action.price_cny:.2f}" if action.price_cny is not None else "-"
             job.log(f"计划：{mark} [{action.account_label}] {action.game_name or 'App ' + str(action.appid)}（报价 {price}）")
         job.log(f"DRY-RUN 共计划 {len(planned)} 条操作（未修改 Steam）；可点“执行增删”应用到 Steam。", "success")
+        _save_plan(ctx, planned, add_planned, remove_planned)
         return {
             "dry_run": True,
             "scanned": summary.scanned,
@@ -483,6 +501,120 @@ def job_wishlist_sync(
     if failed:
         raise RuntimeError(f"有 {failed} 条操作失败（详见日志；常见原因：商店 Cookie 过期，请到“账号”页重新扫码登录）")
     return result
+
+
+def _load_fresh_plan(ctx: AppContext, job: Job) -> Optional[Dict[str, Any]]:
+    """读取仍在 1 小时有效期内的上次比价预演计划；过期/损坏返回 None。"""
+    saved = ctx.repos.settings.get_json(LAST_PLAN_KEY)
+    if not isinstance(saved, dict) or not saved.get("actions"):
+        return None
+    try:
+        saved_at = datetime.strptime(str(saved.get("at") or ""), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    age = (datetime.now() - saved_at).total_seconds()
+    if age < 0 or age > PLAN_FRESH_SECONDS:
+        return None
+    job.log(
+        f"检测到 {int(age // 60)} 分钟前刚完成扫描比价（{saved.get('planned_adds', 0)} 加 / "
+        f"{saved.get('planned_removes', 0)} 删），直接使用上次预演计划执行，跳过重新扫描；"
+        "如需按最新数据执行，请先运行「扫描愿望单并比价」。"
+    )
+    return saved
+
+
+def _execute_cached_plan(
+    ctx: AppContext, job: Job, saved: Dict[str, Any], *, force_rates: bool
+) -> Dict[str, Any]:
+    """跳过扫描，直接执行上次预演计划中的动作。"""
+    service = ctx.wishlist_service()
+    actions: List[PlannedAction] = []
+    for item in saved.get("actions") or []:
+        try:
+            actions.append(
+                PlannedAction(
+                    appid=int(item["appid"]),
+                    game_name=item.get("game_name") or None,
+                    account_id=int(item["account_id"]),
+                    account_label=str(item.get("account_label") or ""),
+                    action=str(item.get("action") or ""),
+                    price_cny=item.get("price_cny"),
+                    reason=str(item.get("reason") or ""),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            job.warn(f"上次计划中有无法解析的条目，已跳过：{exc}")
+    if not actions:
+        job.log("上次预演计划为空或无法解析，将重新扫描。", "warn")
+        return job_wishlist_sync(ctx, job, dry_run=False, force_rates=force_rates, use_cached_plan=False)
+
+    job.set_progress(80, f"按上次预演计划执行 {len(actions)} 项操作…")
+
+    def exec_progress(done: int, total: int, message: str) -> None:
+        job.set_progress(80 + int(18 * done / max(1, total)), message)
+
+    execution = service.executor.execute(
+        actions, dry_run=False, cancel_check=job.check_cancel, on_progress=exec_progress
+    )
+    for action, reason in execution.failed:
+        job.warn(f"失败：[{action.account_label}] {action.action} {action.appid} — {reason}")
+    for action in execution.succeeded:
+        job.log(
+            f"成功：[{action.account_label}] {'添加' if action.action == ACTION_ADD else '移除'} "
+            f"{action.game_name or action.appid}",
+            "success",
+        )
+    failed = len(execution.failed)
+    job.log(f"执行结果：成功 {len(execution.succeeded)} 条，失败 {failed} 条。")
+    result = {
+        "dry_run": False,
+        "from_cached_plan": True,
+        "plan_age_minutes": int((datetime.now() - datetime.strptime(str(saved.get("at")), "%Y-%m-%d %H:%M:%S")).total_seconds() // 60),
+        "scanned": [],
+        "skipped": 0,
+        "planned_adds": int(saved.get("planned_adds") or 0),
+        "planned_removes": int(saved.get("planned_removes") or 0),
+        "executed_ok": len(execution.succeeded),
+        "executed_failed": failed,
+        "steampy": {"enabled": bool(ctx.config.get("steampy.enabled", True)), "cached": True},
+    }
+    job.result = result
+    if failed:
+        raise RuntimeError(
+            f"有 {failed} 条操作失败（详见日志；常见原因：商店 Cookie 过期，请到“账号”页重新扫码登录）"
+        )
+    return result
+
+
+def _save_plan(
+    ctx: AppContext,
+    planned: List[PlannedAction],
+    add_count: int,
+    remove_count: int,
+) -> None:
+    """把本次 DRY-RUN 计划保存到 settings，供 1 小时内的「执行增删」直接复用。"""
+    payload = {
+        "at": now_iso(),
+        "planned_adds": add_count,
+        "planned_removes": remove_count,
+        "actions": [
+            {
+                "appid": action.appid,
+                "game_name": action.game_name,
+                "account_id": action.account_id,
+                "account_label": action.account_label,
+                "action": action.action,
+                "price_cny": action.price_cny,
+                "reason": action.reason,
+            }
+            for action in planned
+        ],
+    }
+    try:
+        ctx.repos.settings.set_json(LAST_PLAN_KEY, payload)
+        logger.info("已保存本次比价计划（%d 项），1 小时内执行增删可直接复用", len(planned))
+    except Exception as exc:  # noqa: BLE001 - 计划保存失败不影响 dry-run 本身
+        logger.debug("保存比价计划失败：%s", exc)
 
 
 def job_wishlist_add(

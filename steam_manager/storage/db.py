@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS steampy_prices (
     found INTEGER NOT NULL DEFAULT 0,
     message TEXT NOT NULL DEFAULT '',
     options_json TEXT NOT NULL DEFAULT '',
+    quotes_json TEXT NOT NULL DEFAULT '',
     sub_checked_at TEXT,
     fetched_at TEXT NOT NULL
 );
@@ -192,6 +193,10 @@ class Database:
         if "options_json" not in columns:
             self.conn.execute(
                 "ALTER TABLE steampy_prices ADD COLUMN options_json TEXT NOT NULL DEFAULT ''"
+            )
+        if "quotes_json" not in columns:
+            self.conn.execute(
+                "ALTER TABLE steampy_prices ADD COLUMN quotes_json TEXT NOT NULL DEFAULT ''"
             )
         self.conn.commit()
 
