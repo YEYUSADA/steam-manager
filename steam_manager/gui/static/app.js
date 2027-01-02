@@ -679,20 +679,26 @@
     }
     var cls = 'py-line' + (py.is_cheaper ? ' cheaper' : '') + (py.is_low_key ? ' lowkey' : '');
     var parts = ['<span class="py-brand">SteamPY</span>'];
-    if (py.key_price !== null && py.key_price !== undefined) {
+    if (py.has_cdk && py.key_price !== null && py.key_price !== undefined) {
       parts.push('<span class="py-price">CDK ' + fmtBase(py.key_price) + '</span>');
+    } else {
+      parts.push('<span class="py-sub">无 CDK 报价</span>');
     }
     if (py.dai_price !== null && py.dai_price !== undefined) {
       parts.push('<span class="py-sub">代购 ' + fmtBase(py.dai_price) + '</span>');
     }
+    if (py.key_price === null && py.dai_price === null && py.market_price !== null && py.market_price !== undefined) {
+      parts.push('<span class="py-sub">余额购 ' + fmtBase(py.market_price) + '</span>');
+    }
     if (py.is_cheaper && py.discount_pct !== null && py.discount_pct !== undefined) {
-      parts.push('<span class="py-off">低于现价 ' + py.discount_pct + '%</span>');
+      parts.push('<span class="py-off">' + esc(py.cheapest_source || 'SteamPY') + '低于现价 ' + py.discount_pct + '%</span>');
     }
     if (py.is_low_key) {
       parts.push('<span class="py-lowkey-tag">⚡ 低价 Key（≤ 现价 ' + py.threshold_pct + '%）</span>');
     }
-    var tip = 'SteamPY（steampy.com）CDK 最低价';
-    if (py.key_price_cny !== null && py.key_price_cny !== undefined) tip += '：¥' + Number(py.key_price_cny).toFixed(2);
+    var tip = 'SteamPY（steampy.com）价格：遍历 ' + (py.options_count || 1) + ' 个购买选项取最低有效 CDK（0.10 占位值不计）';
+    if (py.key_price_cny !== null && py.key_price_cny !== undefined) tip += '；CDK ¥' + Number(py.key_price_cny).toFixed(2);
+    if (py.message) tip += '；' + py.message;
     if (py.fetched_at) tip += '；更新于 ' + py.fetched_at;
     return '<div class="' + cls + '" title="' + esc(tip) + '">' + parts.join('') + '</div>';
   }
@@ -822,7 +828,7 @@
       '<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">' + accountsHtml + '</span></div>' +
       '<div class="muted small">已直接拥有的游戏会自动从所有愿望单移除；对应游戏未实际拥有的 DLC 会保留。价格均按基准货币 ' + esc(data.base || baseCurrency()) + ' 折算，点卡片看详情。' +
       (data.steampy && data.steampy.enabled
-        ? '<br>SteamPY 价格来自第三方 steampy.com（CDK 最低价 / 代购价，人民币）：CDK 价低于当前最低价时高亮显示；CDK 价 ≤ 当前最低价 × ' + data.steampy.threshold_pct + '% 标“低价 Key”（阈值可在设置中修改）' +
+        ? '<br>SteamPY 价格来自第三方 steampy.com（遍历商店页全部 subid/bundleid，取最低有效 CDK 价及代购价；0.10 为无 CDK 占位值不计）：CDK 或代购价低于当前最低价时高亮；真实 CDK 价 ≤ 当前最低价 × ' + data.steampy.threshold_pct + '% 标“低价 Key”（阈值可在设置中修改）' +
           (data.steampy.last_sync ? '；上次同步 ' + esc(String(data.steampy.last_sync).slice(5, 16)) : '；点“扫描并比价”时同步') + '。'
         : '') +
       '</div>' +
@@ -876,8 +882,9 @@
         '<div><span>市场价</span><b>' + (py.market_price_cny !== null && py.market_price_cny !== undefined ? '¥' + Number(py.market_price_cny).toFixed(2) : '-') + '</b></div>' +
         '</div>' +
         (py.is_cheaper
-          ? '<div class="py-detail-note">低于当前 Steam 最低价（' + fmtBase(game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 现价 ' + py.threshold_pct + '%）' : '') + '</div>'
-          : '<div class="py-detail-note muted">SteamPY CDK 价不低于当前 Steam 最低价</div>') +
+          ? '<div class="py-detail-note">' + esc(py.cheapest_source || 'SteamPY') + '价低于当前 Steam 最低价（' + fmtBase(game.min_price_cny) + '）' + (py.discount_pct !== null && py.discount_pct !== undefined ? '约 ' + py.discount_pct + '%' : '') + (py.is_low_key ? '；已触发“低价 Key”提示（≤ 现价 ' + py.threshold_pct + '%）' : '') + '</div>'
+          : '<div class="py-detail-note muted">' + (py.has_cdk ? 'SteamPY CDK 价不低于当前 Steam 最低价' : 'SteamPY 暂无有效 CDK 报价（0.10 为占位值，不计入低价）') + '</div>') +
+        (py.message ? '<div class="py-detail-note muted">' + esc(py.message) + '</div>' : '') +
         '<div class="py-detail-links">' + (py.url ? '<a class="btn ghost xs" href="' + esc(py.url) + '" target="_blank" rel="noopener">SteamPY CDK 页面 ↗</a> ' : '') +
         (py.hot_url ? '<a class="btn ghost xs" href="' + esc(py.hot_url) + '" target="_blank" rel="noopener">SteamPY 代购页面 ↗</a>' : '') +
         '<span class="muted small"> 更新于 ' + esc(py.fetched_at || '-') + '</span></div>' +

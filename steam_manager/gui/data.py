@@ -13,7 +13,7 @@ from steam_manager.library.aliases import expand_aliases
 from steam_manager.library.resolver import SOURCE_LABELS
 from steam_manager.steam_api.currencies import CURRENCY_SYMBOLS, minor_unit_exponent
 from steam_manager.steam_api.errors import SteamError
-from steam_manager.steampy.client import CDK_DETAIL_URL, HOT_GAME_DETAIL_URL
+from steam_manager.steampy.client import CDK_DETAIL_URL, HOT_GAME_DETAIL_URL, NO_CDK_PRICE, options_from_json
 from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY
 from steam_manager.storage.db import now_iso
 from steam_manager.wishlist.comparator import ACTION_ADD, ACTION_REMOVE, plan_app_decision
@@ -109,6 +109,9 @@ def _steampy_payload(
         return None
     found = bool(row.get("found"))
     key_cny = row.get("key_price")
+    # 兼容 v0.7.0 旧缓存：0.10 是 SteamPY 无 CDK 占位值，绝不能当作真实低价
+    if key_cny is not None and float(key_cny) <= NO_CDK_PRICE:
+        key_cny = None
     dai_cny = row.get("dai_price")
     market_cny = row.get("market_price")
 
@@ -121,14 +124,28 @@ def _steampy_payload(
     dai_base = _base(dai_cny)
     market_base = _base(market_cny)
     current = float(min_price) if min_price is not None else None
-    is_cheaper = bool(found and key_base is not None and current is not None and key_base < current - 0.005)
-    is_low_key = bool(is_cheaper and current and current > 0 and key_base <= current * ratio + 1e-9)
+    has_cdk = key_base is not None
+    # 低于现价：CDK 价或代购价任一低于当前 Steam 最低价即高亮；低价 Key 仅按真实 CDK 价判定
+    cheaper_candidates = [(v, "CDK") for v in (key_base,) if v is not None] + [
+        (v, "代购") for v in (dai_base,) if v is not None
+    ]
+    cheapest_base, cheapest_source = (
+        min(cheaper_candidates, key=lambda item: item[0]) if cheaper_candidates else (None, "")
+    )
+    is_cheaper = bool(
+        found and current is not None and cheapest_base is not None and cheapest_base < current - 0.005
+    )
+    is_low_key = bool(
+        found and has_cdk and current and current > 0 and key_base is not None
+        and key_base <= current * ratio + 1e-9
+    )
     discount_pct: Optional[int] = None
-    if is_cheaper and current and current > 0 and key_base is not None:
-        discount_pct = int(round((1 - key_base / current) * 100))
+    if is_cheaper and current and current > 0 and cheapest_base is not None:
+        discount_pct = int(round((1 - cheapest_base / current) * 100))
     game_id = row.get("game_id")
     return {
         "found": found,
+        "has_cdk": has_cdk,
         "message": row.get("message") or "",
         "key_price_cny": key_cny,
         "dai_price_cny": dai_cny,
@@ -136,13 +153,17 @@ def _steampy_payload(
         "key_price": key_base,
         "dai_price": dai_base,
         "market_price": market_base,
+        "cheapest_price": cheapest_base,
+        "cheapest_source": cheapest_source,
         "is_cheaper": is_cheaper,
         "is_low_key": is_low_key,
         "discount_pct": discount_pct,
         "ratio": ratio,
         "threshold_pct": int(round(ratio * 100)),
-        "key_ratio_pct": int(round(key_cny / current * 100)) if (key_cny is not None and current) else None,
+        "key_ratio_pct": int(round(key_base / current * 100)) if (key_base is not None and current) else None,
         "sub_id": row.get("sub_id"),
+        "price_kind": row.get("price_kind") or "subid",
+        "options_count": len(options_from_json(row.get("options_json"))),
         "game_id": game_id,
         "url": CDK_DETAIL_URL.format(game_id=game_id) if game_id else "",
         "hot_url": HOT_GAME_DETAIL_URL.format(game_id=game_id) if game_id else "",

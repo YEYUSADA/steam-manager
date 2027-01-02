@@ -73,7 +73,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "sub_cache_days": 30,
         "delay_seconds": 0.25,
         # 并发查询线程数（首次同步对每个 AppID 各 1 次 Steam appdetails + 1 次 SteamPY）
-        "max_workers": 6,
+        "max_workers": 4,
     },
 }
 

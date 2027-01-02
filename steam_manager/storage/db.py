@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS steampy_prices (
     game_id TEXT,
     found INTEGER NOT NULL DEFAULT 0,
     message TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '',
     sub_checked_at TEXT,
     fetched_at TEXT NOT NULL
 );
@@ -182,8 +183,16 @@ class Database:
         self.init_schema()
 
     def init_schema(self) -> None:
-        """执行幂等建表脚本（CREATE TABLE IF NOT EXISTS）。"""
+        """执行幂等建表脚本（CREATE TABLE IF NOT EXISTS）并补齐旧库缺失列。"""
         self.conn.executescript(SCHEMA_SQL)
+        columns = {
+            str(row[1])
+            for row in self.conn.execute("PRAGMA table_info(steampy_prices)").fetchall()
+        }
+        if "options_json" not in columns:
+            self.conn.execute(
+                "ALTER TABLE steampy_prices ADD COLUMN options_json TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
 
     @contextmanager

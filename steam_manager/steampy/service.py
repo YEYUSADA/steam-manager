@@ -1,8 +1,9 @@
-"""SteamPY 价格批量同步：按配置开关、缓存策略把 CDK/代购/市场价写入本地数据库。
+"""SteamPY 价格批量同步：按配置开关、缓存策略把 CDK/代购/余额购价写入本地数据库。
 
-首次同步需要对每个 AppID 各发起 1 次 Steam appdetails（取 subid）+ 1 次 SteamPY 请求，
-为避免 400+ 款游戏串行耗时过长，默认使用线程池并发（``steampy.max_workers``，默认 6）；
-已缓存（默认 24 小时）的游戏不会重复请求。数据库读写只在主线程进行。
+与 PYTools 插件行为一致：先从 Steam 商店页解析**全部** subid / bundleid 并缓存，
+再逐一查询 SteamPY ``getGame``，取最低有效 CDK 价（0.10 占位值不算真实 CDK）。
+默认 4 线程并发（过高的并发会触发 Steam 商店接口超时），失败项不写缓存以便下次重试。
+数据库读写只在主线程进行。
 """
 
 from __future__ import annotations
@@ -13,23 +14,27 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
 from steam_manager.steampy.client import (
     DEFAULT_HEADERS,
+    MATURE_COOKIES,
     STEAMPY_BASE,
+    PurchaseOption,
     SteamPyClient,
     SteamPyError,
     SteamPyPrice,
-    fetch_sub_id,
+    fetch_purchase_options,
+    options_from_json,
+    options_to_json,
 )
 
 logger = logging.getLogger(__name__)
 
 STEAMPY_LAST_SYNC_KEY = "steampy_last_sync"
-DEFAULT_WORKERS = 6
+DEFAULT_WORKERS = 4
 
 
 @dataclass
@@ -69,14 +74,16 @@ def _is_fresh(stamp: Any, *, hours: float, now: datetime) -> bool:
     return (now - parsed).total_seconds() < hours * 3600
 
 
-def _is_fresh_days(stamp: Any, *, days: float, now: datetime) -> bool:
-    """subid 缓存是否在有效期内（days <= 0 表示每次都重新解析）。"""
-    if days <= 0:
-        return False
-    parsed = _parse_ts(stamp)
-    if parsed is None:
-        return False
-    return (now - parsed).total_seconds() < days * 86400
+def _make_http_client(*, timeout: float, proxy: Optional[str]) -> httpx.Client:
+    """构造访问 Steam 商店页与 SteamPY 的 HTTP 客户端。"""
+    return httpx.Client(
+        timeout=timeout,
+        proxy=proxy,
+        follow_redirects=True,
+        headers=DEFAULT_HEADERS,
+        cookies=MATURE_COOKIES,
+        trust_env=proxy is None,
+    )
 
 
 def _query_one(
@@ -84,31 +91,53 @@ def _query_one(
     client: httpx.Client,
     appid: int,
     *,
-    sub_id: str,
-    need_sub_id: bool,
+    options: List[PurchaseOption],
+    need_options: bool,
     delay: float,
-) -> Tuple[str, Optional[str], Optional[str], Any]:
+    cancel_check: Optional[Callable[[], None]] = None,
+) -> Tuple[str, List[PurchaseOption], str, Any]:
     """在线程池中查询单个 AppID（只做 HTTP，不访问数据库）。
 
     Returns:
-        ``(status, sub_id, error, price)``；status 为 ``found`` / ``not_found`` /
+        ``(status, options, error, price)``；status 为 ``found`` / ``not_found`` /
         ``no_package`` / ``failed``。``price`` 为 :class:`SteamPyPrice` 或 None。
     """
     try:
-        if need_sub_id:
-            fetched = fetch_sub_id(client, appid) or ""
-            if not fetched:
-                return "no_package", None, "", None
-            sub_id = fetched
+        if cancel_check:
+            cancel_check()
+        current_options = options
+        if need_options or not current_options:
+            # 商店页偶发超时，最多补试 1 次（更换 cc/us 回退）；区分“无购买选项”和“网络失败”
+            fetch_error = ""
+            for _ in range(2):
+                try:
+                    current_options = fetch_purchase_options(client, appid)
+                    if current_options:
+                        break
+                except Exception as exc:  # noqa: BLE001 - 记录最后一次错误
+                    fetch_error = str(exc)
+            if not current_options:
+                if fetch_error:
+                    return "failed", [], fetch_error, None
+                return "no_package", [], "", None
+        if cancel_check:
+            cancel_check()
+
+        def _on_option(_option: PurchaseOption, _price: SteamPyPrice) -> None:
+            if cancel_check:
+                cancel_check()
+
         try:
-            price = steam_py.get_game_price(appid, sub_id)
+            price = steam_py.get_best_price(appid, current_options, on_option=_on_option)
         except SteamPyError as exc:
-            return "failed", sub_id, str(exc), None
+            return "failed", current_options, str(exc), None
         if price.found:
-            return "found", sub_id, "", price
-        return "not_found", sub_id, "", price
+            return "found", current_options, "", price
+        if price.error:
+            return "failed", current_options, price.message, None
+        return "not_found", current_options, "", price
     except Exception as exc:  # noqa: BLE001 - 单个游戏失败不影响整体
-        return "failed", sub_id, str(exc), None
+        return "failed", options, str(exc), None
     finally:
         if delay > 0:
             time.sleep(delay)
@@ -129,7 +158,7 @@ def sync_steampy_prices(
     Args:
         ctx: 应用上下文（使用 config / repos / settings）
         appids: 需要同步的 AppID 序列
-        force: True 时忽略价格缓存有效期，全部重新查询价格（subid 仍按 sub_cache_days 复用）
+        force: True 时忽略价格缓存有效期，全部重新查询价格（已缓存的购买选项可直接复用）
         on_progress: 进度回调 ``(done, total, message)``
         cancel_check: 任务取消检查（抛出异常即中止）
         http_client: 注入的 httpx.Client（测试用；提供后不自动关闭，默认单线程避免 Mock 竞态）
@@ -144,7 +173,6 @@ def sync_steampy_prices(
         return report
 
     cache_hours = float(ctx.config.get("steampy.cache_hours", 24) or 0)
-    sub_cache_days = float(ctx.config.get("steampy.sub_cache_days", 30) or 0)
     delay = max(0.0, float(ctx.config.get("steampy.delay_seconds", 0.25) or 0))
     timeout = float(ctx.config.get("http.timeout_seconds", 20.0) or 20.0)
     proxy = str(ctx.config.get("http.proxy", "") or "").strip() or None
@@ -159,17 +187,11 @@ def sync_steampy_prices(
     total = len(ordered)
 
     owns_client = http_client is None
-    client = http_client or httpx.Client(
-        timeout=timeout,
-        proxy=proxy,
-        follow_redirects=True,
-        headers=DEFAULT_HEADERS,
-        trust_env=proxy is None,
-    )
+    client = http_client or _make_http_client(timeout=timeout, proxy=proxy)
     steam_py = SteamPyClient(client=client, base_url=STEAMPY_BASE)
 
     # 1) 先筛选待查询项（缓存命中的直接计数）
-    pending: Dict[int, Tuple[str, bool, Optional[str]]] = {}
+    pending: Dict[int, Tuple[List[PurchaseOption], bool]] = {}
     done = 0
     try:
         for appid in ordered:
@@ -179,6 +201,7 @@ def sync_steampy_prices(
             if (
                 not force
                 and row is not None
+                and bool(row.get("found"))
                 and _is_fresh(row.get("fetched_at"), hours=cache_hours, now=current)
             ):
                 report.from_cache += 1
@@ -186,13 +209,8 @@ def sync_steampy_prices(
                 if on_progress:
                     on_progress(done, total, f"SteamPY 缓存命中 {appid}（{done}/{total}）")
                 continue
-            sub_id = str(row.get("sub_id") or "") if row else ""
-            sub_checked_at = row.get("sub_checked_at") if row else None
-            need_sub_id = (
-                not sub_id
-                or not _is_fresh_days(sub_checked_at, days=sub_cache_days, now=current)
-            )
-            pending[appid] = (sub_id, need_sub_id, sub_checked_at)
+            options = options_from_json(row.get("options_json") if row else None)
+            pending[appid] = (options, not options)
 
         if not pending:
             return report
@@ -207,19 +225,20 @@ def sync_steampy_prices(
                     steam_py,
                     client,
                     appid,
-                    sub_id=sub_id,
-                    need_sub_id=need_sub_id,
+                    options=options,
+                    need_options=need_options,
                     delay=delay,
-                ): (appid, need_sub_id, sub_checked_at)
-                for appid, (sub_id, need_sub_id, sub_checked_at) in pending.items()
+                    cancel_check=cancel_check,
+                ): appid
+                for appid, (options, need_options) in pending.items()
             }
             for future in as_completed(futures):
                 if cancel_check:
                     cancel_check()
-                appid, need_sub_id, old_sub_checked_at = futures[future]
-                status, sub_id, error, price = future.result()
-                sub_checked_at = now_text if need_sub_id else (old_sub_checked_at or now_text)
+                appid = futures[future]
+                status, options, error, price = future.result()
                 done += 1
+                options_json = options_to_json(options)
                 if status == "no_package":
                     report.not_found += 1
                     ctx.repos.steampy.upsert(
@@ -228,6 +247,7 @@ def sync_steampy_prices(
                         price_kind="subid",
                         found=False,
                         message="Steam 商店无可用购买选项（可能锁区 / 免费 / 未发售）",
+                        options_json=options_json,
                         sub_checked_at=now_text,
                         fetched_at=now_text,
                     )
@@ -242,30 +262,37 @@ def sync_steampy_prices(
                     report.found += 1
                     ctx.repos.steampy.upsert(
                         appid,
-                        sub_id=sub_id,
-                        price_kind="subid",
+                        sub_id=price.sub_id,
+                        price_kind=price.price_kind,
                         key_price=price.key_price,
                         market_price=price.market_price,
                         dai_price=price.dai_price,
                         game_id=price.game_id,
                         found=True,
-                        message="",
-                        sub_checked_at=sub_checked_at,
+                        message=price.message,
+                        options_json=options_json,
+                        sub_checked_at=now_text,
                         fetched_at=now_text,
                     )
-                    key_text = f"¥{price.key_price:.2f}" if price.key_price is not None else "-"
+                    key_text = f"CDK ¥{price.key_price:.2f}" if price.key_price is not None else (
+                        f"代购 ¥{price.dai_price:.2f}" if price.dai_price is not None else "-"
+                    )
                     if on_progress:
-                        on_progress(done, total, f"SteamPY {appid}：CDK {key_text}（{done}/{total}）")
+                        on_progress(
+                            done, total,
+                            f"SteamPY {appid}（{price.options_checked}/{price.options_total} 选项）：{key_text}（{done}/{total}）",
+                        )
                 else:
                     report.not_found += 1
                     message = (price.message if isinstance(price, SteamPyPrice) else "") or "SteamPY 暂未录入该游戏"
                     ctx.repos.steampy.upsert(
                         appid,
-                        sub_id=sub_id,
-                        price_kind="subid",
+                        sub_id=price.sub_id if isinstance(price, SteamPyPrice) else None,
+                        price_kind=price.price_kind if isinstance(price, SteamPyPrice) else "subid",
                         found=False,
                         message=message,
-                        sub_checked_at=sub_checked_at,
+                        options_json=options_json,
+                        sub_checked_at=now_text,
                         fetched_at=now_text,
                     )
                     if on_progress:

@@ -85,4 +85,4 @@ steampy:
   # 每个查询任务结束后的间隔秒数（独立于 Steam 请求限速）
   delay_seconds: 0.25
   # 并发查询线程数（首次同步需要逐个游戏查 subid + SteamPY，并发可显著缩短耗时；1 表示串行）
-  max_workers: 6
+  max_workers: 4

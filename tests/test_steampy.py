@@ -1,4 +1,4 @@
-"""SteamPY 价格模块测试：接口解析、subid 获取、缓存同步、愿望单合并与配置校验。"""
+"""SteamPY 价格模块测试：多购买选项解析、0.10 占位值、缓存同步、愿望单合并与配置校验。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,14 @@ import pytest
 
 from steam_manager.config import Config
 from steam_manager.steampy.client import (
+    PurchaseOption,
     SteamPyClient,
     SteamPyError,
+    extract_purchase_options,
+    fetch_purchase_options,
     fetch_sub_id,
+    options_from_json,
+    options_to_json,
     parse_game_response,
 )
 from steam_manager.steampy.service import STEAMPY_LAST_SYNC_KEY, sync_steampy_prices
@@ -22,7 +27,10 @@ from steam_manager.storage.models import PriceQuote, WishlistItem
 
 def _config(data=None) -> Config:
     base = {
-        "steampy": {"enabled": True, "low_price_ratio": 0.7, "cache_hours": 24, "sub_cache_days": 30, "delay_seconds": 0, "max_workers": 1},
+        "steampy": {
+            "enabled": True, "low_price_ratio": 0.7, "cache_hours": 24,
+            "sub_cache_days": 30, "delay_seconds": 0, "max_workers": 1,
+        },
         "http": {"proxy": "", "timeout_seconds": 5.0},
     }
     if data:
@@ -35,24 +43,66 @@ def _client(handler) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
 
 
+def _store_html(appid: int, options) -> str:
+    """构造与 Steam 商店页一致的购买选项表单片段。"""
+    inputs = "".join(
+        f'<input type="hidden" name="{kind}" value="{oid}">'
+        for kind, oid in options
+    )
+    return f"<html><title>在 Steam 上购买 App {appid}</title><form>{inputs}</form></html>"
+
+
+def _py_json(key=None, market=None, dai=None, gid="game", ok=True, message="success"):
+    return {
+        "success": ok,
+        "message": message,
+        "result": (
+            {"keyPrice": key, "marketPrice": market, "daiPrice": dai, "id": gid}
+            if ok else None
+        ),
+    }
+
+
 # ---------------------------------------------------------------------- 协议解析
-def test_parse_game_response_success_and_not_found_and_invalid():
+def test_parse_game_response_ignores_placeholder_cdk():
     price = parse_game_response(
-        620,
-        "14",
+        620, "14",
         {"success": True, "result": {"keyPrice": 12.5, "marketPrice": 19.99, "daiPrice": "15.2", "id": "abc"}},
     )
     assert price.found is True and price.key_price == 12.5 and price.market_price == 19.99
-    assert price.dai_price == 15.2 and price.game_id == "abc" and price.sub_id == "14"
+    assert price.dai_price == 15.2 and price.game_id == "abc" and price.sub_id == "14" and price.has_cdk
+
+    # 0.10 是 SteamPY 的“无 CDK”占位值，不是 1 毛钱 CDK
+    placeholder = parse_game_response(2358720, "847489", _py_json(key=0.10, market=181.97, dai=176.34, gid="g1"))
+    assert placeholder.found is True and placeholder.has_cdk is False
+    assert placeholder.key_price is None and placeholder.dai_price == 176.34
+    assert "暂无 CDK" in placeholder.message
 
     missing = parse_game_response(1, "2", {"success": False, "message": "暂时没有录入该游戏", "code": 203, "result": None})
     assert missing.found is False and "没有录入" in missing.message
 
-    empty = parse_game_response(1, "2", {"success": True, "result": {"keyPrice": None, "marketPrice": None}})
+    empty = parse_game_response(1, "2", _py_json(key=None, market=None, dai=None, ok=True))
     assert empty.found is False and "未返回有效价格" in empty.message
 
     with pytest.raises(SteamPyError):
         parse_game_response(1, "2", ["not", "a", "dict"])
+
+
+def test_extract_purchase_options_and_json_roundtrip():
+    html = _store_html(1623730, [
+        ("bundleid", "77692"), ("subid", "576498"), ("subid", "576498"),
+        ("bundleid", "38048"), ("bundleid", "96954"),
+    ])
+    options = extract_purchase_options(html)
+    assert options == [
+        PurchaseOption("subid", "576498"),
+        PurchaseOption("bundleid", "38048"),
+        PurchaseOption("bundleid", "77692"),
+        PurchaseOption("bundleid", "96954"),
+    ]
+    assert options_from_json(options_to_json(options)) == options
+    assert options_from_json("bad json") == []
+    assert extract_purchase_options("") == []
 
 
 def test_steampy_client_queries_game_endpoint_and_handles_errors():
@@ -61,16 +111,16 @@ def test_steampy_client_queries_game_endpoint_and_handles_errors():
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
         if "subId=576498" in str(request.url):
-            return httpx.Response(200, json={"success": True, "result": {"keyPrice": 0.1, "marketPrice": 181.97, "daiPrice": 176.34, "id": "g1"}})
+            return httpx.Response(200, json=_py_json(key=0.10, market=73.33, dai=71.06, gid="g1"))
         if "subId=203" in str(request.url):
-            return httpx.Response(200, json={"success": False, "message": "暂时没有录入该游戏", "code": 203, "result": None})
+            return httpx.Response(200, json=_py_json(ok=False, message="暂时没有录入该游戏"))
         if "subId=500" in str(request.url):
             return httpx.Response(200, text="<html>oops</html>")
         return httpx.Response(502, text="bad gateway")
 
     client = SteamPyClient(client=_client(handler))
     price = client.get_game_price(1623730, "576498")
-    assert price.found and price.key_price == 0.1 and price.dai_price == 176.34
+    assert price.found and price.key_price is None and price.dai_price == 71.06 and price.has_cdk is False
     assert "steampy.com/xboot/common/plugIn/getGame" in seen[0] and "type=subid" in seen[0]
 
     missing = client.get_game_price(1, "203")
@@ -82,45 +132,63 @@ def test_steampy_client_queries_game_endpoint_and_handles_errors():
         client.get_game_price(1, "501")
 
 
-def test_fetch_sub_id_packages_and_fallback_and_empty():
-    def packages_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"1623730": {"success": True, "data": {"packages": [576498, 576499]}}})
+def test_get_best_price_picks_lowest_valid_cdk_across_options():
+    """实测《Marvel's Spider-Man 2》：主 subid 只有 0.10 占位，bundleid 45901 有真实 CDK ¥26。"""
+    options = [PurchaseOption("subid", "1219797"), PurchaseOption("bundleid", "45901")]
 
-    assert fetch_sub_id(_client(packages_handler), 1623730) == "576498"
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "subId=1219797" in str(request.url):
+            return httpx.Response(200, json=_py_json(key=0.10, market=258.66, dai=250.66, gid="g-main"))
+        return httpx.Response(200, json=_py_json(key=26.00, market=468.51, dai=None, gid="g-bundle"))
 
-    def groups_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"1": {"success": True, "data": {"packages": [], "package_groups": [{"subs": [{"packageid": 88}]}]}}},
-        )
+    client = SteamPyClient(client=_client(handler))
+    best = client.get_best_price(2651280, options)
+    assert best.found and best.has_cdk and best.key_price == 26.0
+    assert best.sub_id == "45901" and best.price_kind == "bundleid" and best.game_id == "g-bundle"
+    assert best.dai_price == 250.66 and best.market_price == 258.66
+    assert best.options_checked == 2 and best.options_total == 2
 
-    assert fetch_sub_id(_client(groups_handler), 1) == "88"
 
-    def empty_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"2": {"success": True, "data": {"packages": []}}})
+def test_get_best_price_all_options_missing_or_failed():
+    options = [PurchaseOption("subid", "1"), PurchaseOption("bundleid", "2")]
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_py_json(ok=False, message="暂时没有录入该游戏"))
+    missing = SteamPyClient(client=_client(handler)).get_best_price(1, options)
+    assert missing.found is False and "没有录入" in missing.message and missing.options_checked == 2
 
-    assert fetch_sub_id(_client(empty_handler), 2) is None
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="down")
+    failed = SteamPyClient(client=_client(fail_handler)).get_best_price(1, options)
+    assert failed.found is False and "HTTP 503" in failed.message
 
-    def bad_status(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="oops")
 
-    with pytest.raises(SteamPyError, match="HTTP 503"):
-        fetch_sub_id(_client(bad_status), 3)
+def test_fetch_purchase_options_html_primary_and_appdetails_fallback():
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "store.steampowered.com" and "/app/620/" in str(request.url):
+            return httpx.Response(200, text=_store_html(620, [("subid", "14"), ("bundleid", "99")]))
+        if host == "store.steampowered.com" and "/api/appdetails" in str(request.url):
+            return httpx.Response(200, json={"621": {"success": True, "data": {"packages": [88, 89]}}})
+        return httpx.Response(200, text="<html>nothing</html>")
+
+    with _client(handler) as client:
+        opts = fetch_purchase_options(client, 620)
+        assert opts == [PurchaseOption("subid", "14"), PurchaseOption("bundleid", "99")]
+        assert fetch_sub_id(client, 620) == "14"
+        assert fetch_purchase_options(client, 621) == [PurchaseOption("subid", "88"), PurchaseOption("subid", "89")]
+        assert fetch_purchase_options(client, 622) == []
 
 
 # ---------------------------------------------------------------------- 同步与缓存
-def test_sync_steampy_prices_fetches_price_caches_and_forces(repos):
-    calls = {"appdetails": 0, "steampy": 0}
+def test_sync_steampy_prices_fetches_html_options_caches_and_forces(repos):
+    calls = {"html": 0, "steampy": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "store.steampowered.com":
-            calls["appdetails"] += 1
-            return httpx.Response(200, json={"620": {"success": True, "data": {"packages": [14]}}})
+            calls["html"] += 1
+            return httpx.Response(200, text=_store_html(620, [("subid", "14")]))
         calls["steampy"] += 1
-        return httpx.Response(
-            200,
-            json={"success": True, "result": {"keyPrice": 12.5, "marketPrice": 19.99, "daiPrice": 15.2, "id": "Game620"}},
-        )
+        return httpx.Response(200, json=_py_json(key=12.5, market=19.99, dai=15.2, gid="Game620"))
 
     ctx = SimpleNamespace(config=_config(), repos=repos)
     now = datetime(2027, 1, 2, 10, 0, 0)
@@ -130,10 +198,11 @@ def test_sync_steampy_prices_fetches_price_caches_and_forces(repos):
             ctx, [620], http_client=client, now=now, on_progress=lambda d, t, m: progress.append((d, t, m))
         )
     assert report.enabled and report.queried == 1 and report.found == 1 and report.failed == 0
-    assert calls == {"appdetails": 1, "steampy": 1}
+    assert calls == {"html": 1, "steampy": 1}
     row = repos.steampy.get(620)
     assert row["found"] is True and row["sub_id"] == "14" and row["key_price"] == 12.5
     assert row["market_price"] == 19.99 and row["dai_price"] == 15.2 and row["game_id"] == "Game620"
+    assert options_from_json(row["options_json"]) == [PurchaseOption("subid", "14")]
     saved = repos.settings.get_json(STEAMPY_LAST_SYNC_KEY)
     assert saved["at"] == "2027-01-02 10:00:00" and saved["found"] == 1
     assert progress and progress[-1][0] == 1
@@ -141,12 +210,12 @@ def test_sync_steampy_prices_fetches_price_caches_and_forces(repos):
     # 缓存有效期内不重复请求
     with _client(handler) as client:
         cached = sync_steampy_prices(ctx, [620], http_client=client, now=datetime(2027, 1, 2, 11, 0, 0))
-    assert cached.from_cache == 1 and cached.queried == 0 and calls == {"appdetails": 1, "steampy": 1}
+    assert cached.from_cache == 1 and cached.queried == 0 and calls == {"html": 1, "steampy": 1}
 
-    # 强制刷新重新请求
+    # 强制刷新复用已缓存的购买选项，不再请求 Steam 商店页
     with _client(handler) as client:
         forced = sync_steampy_prices(ctx, [620], http_client=client, force=True, now=datetime(2027, 1, 2, 11, 5, 0))
-    assert forced.queried == 1 and calls == {"appdetails": 1, "steampy": 2}
+    assert forced.queried == 1 and calls == {"html": 1, "steampy": 2}
     assert repos.steampy.get(620)["fetched_at"] == "2027-01-02 11:05:00"
 
     # 缓存过期后重新请求
@@ -158,15 +227,21 @@ def test_sync_steampy_prices_fetches_price_caches_and_forces(repos):
 def test_sync_steampy_handles_no_package_not_recorded_and_failures(repos):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "store.steampowered.com":
-            if "appids=111" in str(request.url):
-                return httpx.Response(200, json={"111": {"success": True, "data": {"packages": []}}})
-            if "appids=222" in str(request.url):
-                return httpx.Response(200, json={"222": {"success": True, "data": {"packages": [2220]}}})
-            if "appids=333" in str(request.url):
-                return httpx.Response(200, json={"333": {"success": True, "data": {"packages": [3330]}}})
-            return httpx.Response(503, text="oops")
+            if "/api/appdetails" in str(request.url):
+                if "appids=444" in str(request.url):
+                    return httpx.Response(503, text="oops")
+                return httpx.Response(200, json={"111": {"success": False}})
+            if "/app/111/" in str(request.url):
+                return httpx.Response(200, text="<html>站点错误</html>")
+            if "/app/222/" in str(request.url):
+                return httpx.Response(200, text=_store_html(222, [("subid", "2220")]))
+            if "/app/333/" in str(request.url):
+                return httpx.Response(200, text=_store_html(333, [("subid", "3330")]))
+            if "/app/444/" in str(request.url):
+                return httpx.Response(503, text="oops")
+            return httpx.Response(200, text="<html>nothing</html>")
         if "subId=2220" in str(request.url):
-            return httpx.Response(200, json={"success": False, "message": "暂时没有录入该游戏", "code": 203, "result": None})
+            return httpx.Response(200, json=_py_json(ok=False, message="暂时没有录入该游戏"))
         if "subId=3330" in str(request.url):
             return httpx.Response(200, text="<html>rate limit</html>")
         return httpx.Response(500, text="err")
@@ -214,19 +289,26 @@ def _wishlist_ctx(tmp_path, *, ratio=0.7, enabled=True):
             WishlistItem(account.id, 100, "Low Key Game", 0, None, ts),
             WishlistItem(account.id, 200, "Slight Deal", 0, None, ts),
             WishlistItem(account.id, 300, "Expensive Key", 0, None, ts),
+            WishlistItem(account.id, 400, "Placeholder Key", 0, None, ts),
+            WishlistItem(account.id, 500, "Dai Only Deal", 0, None, ts),
         ],
     )
     ctx.repos.wishlist.upsert_quotes(
         [
-            PriceQuote(account.id, 100, 10000, "CNY", 100.0, True, "cn", "wishlist_scan", ts),
-            PriceQuote(account.id, 200, 10000, "CNY", 100.0, True, "cn", "wishlist_scan", ts),
-            PriceQuote(account.id, 300, 10000, "CNY", 100.0, True, "cn", "wishlist_scan", ts),
+            PriceQuote(account.id, appid, 10000, "CNY", 100.0, True, "cn", "wishlist_scan", ts)
+            for appid in (100, 200, 300, 400, 500)
         ]
     )
-    ctx.repos.app_names.upsert_many({100: "低价 Key 游戏", 200: "小幅优惠", 300: "更贵 Key"})
+    ctx.repos.app_names.upsert_many({
+        100: "低价 Key 游戏", 200: "小幅优惠", 300: "更贵 Key",
+        400: "占位价游戏", 500: "仅代购优惠",
+    })
     ctx.repos.steampy.upsert(100, sub_id="1000", key_price=60.0, market_price=70.0, dai_price=65.0, game_id="g100", found=True, fetched_at=ts)
     ctx.repos.steampy.upsert(200, sub_id="2000", key_price=80.0, market_price=90.0, dai_price=85.0, game_id="g200", found=True, fetched_at=ts)
     ctx.repos.steampy.upsert(300, sub_id="3000", key_price=120.0, market_price=130.0, dai_price=125.0, game_id="g300", found=True, fetched_at=ts)
+    # 旧版缓存里残留的 0.10 占位值，展示时必须按“无 CDK”处理
+    ctx.repos.steampy.upsert(400, sub_id="4000", key_price=0.10, market_price=120.0, dai_price=110.0, game_id="g400", found=True, fetched_at=ts)
+    ctx.repos.steampy.upsert(500, sub_id="5000", key_price=None, market_price=90.0, dai_price=60.0, game_id="g500", found=True, fetched_at=ts)
     ctx.repos.steampy.upsert(999, sub_id="9990", found=False, message="SteamPY 暂未录入该游戏", fetched_at=ts)
     return ctx
 
@@ -241,22 +323,30 @@ def test_build_wishlist_merges_steampy_prices_and_low_key_threshold(tmp_path):
         ctx.close()
     assert data["steampy"]["enabled"] is True
     assert data["steampy"]["threshold_pct"] == 70
-    assert data["steampy"]["found"] == 3
-    assert data["steampy"]["cheaper"] == 2
+    assert data["steampy"]["found"] == 5
+    assert data["steampy"]["cheaper"] == 3  # 100(CDK), 200(CDK), 500(代购)
     assert data["steampy"]["low_key"] == 1
     assert data["stats"]["steampy_low_key"] == 1
 
     by_id = {g["appid"]: g for g in data["games"]}
     low = by_id[100]["steampy"]
     assert low["found"] is True and low["key_price"] == 60.0 and low["key_price_cny"] == 60.0
-    assert low["is_cheaper"] is True and low["is_low_key"] is True and low["discount_pct"] == 40
-    assert low["url"].endswith("gameId=g100")
+    assert low["has_cdk"] is True and low["is_cheaper"] is True and low["is_low_key"] is True
+    assert low["discount_pct"] == 40 and low["url"].endswith("gameId=g100")
 
     slight = by_id[200]["steampy"]
     assert slight["is_cheaper"] is True and slight["is_low_key"] is False and slight["discount_pct"] == 20
 
     expensive = by_id[300]["steampy"]
     assert expensive["is_cheaper"] is False and expensive["is_low_key"] is False
+
+    placeholder = by_id[400]["steampy"]
+    assert placeholder["key_price"] is None and placeholder["has_cdk"] is False
+    assert placeholder["is_low_key"] is False and placeholder["is_cheaper"] is False
+
+    dai_only = by_id[500]["steampy"]
+    assert dai_only["has_cdk"] is False and dai_only["is_cheaper"] is True
+    assert dai_only["cheapest_source"] == "代购" and dai_only["is_low_key"] is False
 
     # 阈值调高到 50% 后，60 元不再算低价 Key
     ctx2 = _wishlist_ctx(tmp_path / "r50", ratio=0.5)
@@ -289,7 +379,7 @@ def test_build_wishlist_steampy_converts_non_cny_base(tmp_path):
         today = date.today().isoformat()
         ctx.repos.rates.upsert_many("USD", today, {"CNY": 7.0}, "exchangerate_api")
         ts = now_iso()
-        # 基准 USD 下：现价 $10（CNY 口径 70 元），SteamPY key ¥56 = $8 → 56 <= 70*0.7=49? 不，56 > 49 → 不高亮低价 Key，但低于现价 $8 < $10
+        # 基准 USD 下：现价 $10（CNY 口径 70 元），SteamPY key ¥56 = $8 < $10，但 > 70*0.7=49
         account = ctx.repos.accounts.list_all()[0]
         ctx.repos.wishlist.upsert_quotes(
             [
@@ -349,17 +439,17 @@ def test_sync_steampy_uses_concurrency_for_many_appids(repos):
     import time as _time
 
     lock = threading.Lock()
-    counts = {"appdetails": 0, "steampy": 0}
+    counts = {"html": 0, "steampy": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        _time.sleep(0.05)
+        _time.sleep(0.09)
         with lock:
             if request.url.host == "store.steampowered.com":
-                counts["appdetails"] += 1
-                appid = str(request.url).split("appids=")[1].split("&")[0]
-                return httpx.Response(200, json={appid: {"success": True, "data": {"packages": [int(appid) * 10]}}})
+                counts["html"] += 1
+                appid = str(request.url).split("/app/")[1].split("/")[0]
+                return httpx.Response(200, text=_store_html(int(appid), [("subid", str(int(appid) * 10))]))
             counts["steampy"] += 1
-        return httpx.Response(200, json={"success": True, "result": {"keyPrice": 9.9, "marketPrice": 19.9, "daiPrice": 12.9, "id": "g"}})
+        return httpx.Response(200, json=_py_json(key=9.9, market=19.9, dai=12.9, gid="g"))
 
     appids = [1001, 1002, 1003, 1004, 1005, 1006]
     ctx = SimpleNamespace(config=_config({"steampy": {"max_workers": 4}}), repos=repos)
@@ -368,9 +458,9 @@ def test_sync_steampy_uses_concurrency_for_many_appids(repos):
         report = sync_steampy_prices(ctx, appids, http_client=client, now=datetime(2027, 1, 2, 10, 0, 0))
     elapsed = _time.monotonic() - started
     assert report.found == 6 and report.failed == 0 and report.queried == 6
-    assert counts == {"appdetails": 6, "steampy": 6}
-    # 串行至少 6*2*0.09=1.08s；4 并发理论约 0.36s，留足余量断言 < 0.85s
-    assert elapsed < 0.85, f"并发查询耗时异常：{elapsed:.3f}s"
+    assert counts == {"html": 6, "steampy": 6}
+    # 串行至少 6*2*0.09=1.08s；4 并发理论约 0.36s，留足余量断言 < 0.95s
+    assert elapsed < 0.95, f"并发查询耗时异常：{elapsed:.3f}s"
     assert all(repos.steampy.get(a)["found"] for a in appids)
 
 
